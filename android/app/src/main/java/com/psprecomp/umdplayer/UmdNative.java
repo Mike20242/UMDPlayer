@@ -6,7 +6,20 @@ public final class UmdNative {
         System.loadLibrary("umdplayer_jni");
     }
 
+    public interface ExtractCallback {
+        /** Return true to cancel extraction. */
+        boolean onProgress(long doneBytes, long totalBytes, String currentFile);
+    }
+
     public static native String   openDiscFd(int fd, String displayName);
+    public static native String   openDiscDir(String dirPath);
+    /**
+     * Validate & extract a UMD Video ISO to destRoot/<catalog_id>/.
+     * Returns null on success (writes extracted path into outDir[0]),
+     * "WRONG_ISO" if not a UMD Video ISO, or an error string.
+     */
+    public static native String   extractIsoFd(int fd, String destRoot,
+                                               ExtractCallback cb, String[] outDir);
     public static native void     closeDisc();
 
     public static native String   getTitle();

@@ -13,6 +13,11 @@
 #ifdef _WIN32
 #define fseeko _fseeki64
 #define ftello _ftelli64
+#else
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #endif
 
 /* ---- Endian helpers ------------------------------------------------------ */
@@ -714,6 +719,351 @@ int umd_disc_open_fd(int fd, const char *display_name, umd_disc *out,
 #endif
 }
 
+#ifndef _WIN32
+static int mkdir_p(const char *path) {
+    char tmp[1024];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, n + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static uint8_t *read_whole_file(const char *path, size_t *out_size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseeko(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    int64_t sz = ftello(f);
+    if (sz < 0 || sz > 64 * 1024 * 1024) { fclose(f); return NULL; }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz ? (size_t)sz : 1);
+    if (!buf) { fclose(f); return NULL; }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); return NULL;
+    }
+    fclose(f);
+    if (out_size) *out_size = (size_t)sz;
+    return buf;
+}
+
+static void sanitize_catalog(const char *in, char *out, size_t cap) {
+    size_t k = 0;
+    for (size_t i = 0; in && in[i] && k + 1 < cap; i++) {
+        char c = in[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out[k++] = c;
+        }
+    }
+    out[k] = '\0';
+    if (k == 0 && cap > 12) strcpy(out, "UMD_UNKNOWN");
+}
+
+static int ieq_suffix(const char *s, const char *suf) {
+    size_t sl = strlen(s), fl = strlen(suf);
+    if (sl < fl) return 0;
+    return ieq_str(s + (sl - fl), suf);
+}
+#endif
+
+int umd_extract_iso_fd(int fd, const char *dest_root,
+                       char *out_dir, size_t out_dir_cap,
+                       umd_extract_cb cb, void *userdata,
+                       char *errbuf, size_t errlen) {
+#ifdef _WIN32
+    (void)fd; (void)dest_root; (void)out_dir; (void)out_dir_cap;
+    (void)cb; (void)userdata;
+    set_err(errbuf, errlen, "umd_extract_iso_fd is not supported on Windows.");
+    return -1;
+#else
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) {
+        set_err(errbuf, errlen, "Failed to open ISO descriptor.");
+        return -1;
+    }
+
+    umd_iso_entry *entries = (umd_iso_entry *)calloc(1024, sizeof(*entries));
+    if (!entries) {
+        fclose(fp);
+        set_err(errbuf, errlen, "Out of memory.");
+        return -1;
+    }
+
+    int n = umd_iso_list(fp, entries, 1024);
+    if (n < 0) {
+        free(entries);
+        fclose(fp);
+        set_err(errbuf, errlen, "Hey! That's not the correct ISO! Try again!");
+        return -2;
+    }
+    if (n > 1024) n = 1024;
+
+    int found_umd_video = 0;
+    int has_mps = 0;
+    umd_meta meta;
+    memset(&meta, 0, sizeof(meta));
+    uint64_t total_bytes = 0;
+
+    for (int i = 0; i < n; i++) {
+        if (entries[i].is_dir) {
+            if (ieq_str(entries[i].path, "/UMD_VIDEO")) found_umd_video = 1;
+            continue;
+        }
+        const char *p = entries[i].path;
+        if (ieq_str(p, "/UMD_DATA.BIN")) {
+            uint8_t *b = umd_iso_read_entry(fp, &entries[i]);
+            if (b) { parse_umd_data(b, (size_t)entries[i].size, &meta); free(b); }
+            total_bytes += entries[i].size;
+        } else if (strncmp(p, "/UMD_VIDEO/", 11) == 0) {
+            total_bytes += entries[i].size;
+            if (ieq_suffix(p, ".MPS")) has_mps = 1;
+        }
+    }
+
+    if (!found_umd_video || !has_mps) {
+        free(entries);
+        fclose(fp);
+        set_err(errbuf, errlen, "Hey! That's not the correct ISO! Try again!");
+        return -2;
+    }
+
+    char catalog[64];
+    sanitize_catalog(meta.disc_id, catalog, sizeof(catalog));
+
+    char target_dir[1024];
+    snprintf(target_dir, sizeof(target_dir), "%s/%s", dest_root, catalog);
+    if (mkdir_p(target_dir) != 0) {
+        free(entries);
+        fclose(fp);
+        set_err(errbuf, errlen, "Failed to create UMDPlayer extraction directory.");
+        return -1;
+    }
+
+    const size_t chunk_sz = 256 * 1024;
+    uint8_t *chunk = (uint8_t *)malloc(chunk_sz);
+    if (!chunk) {
+        free(entries);
+        fclose(fp);
+        set_err(errbuf, errlen, "Out of memory.");
+        return -1;
+    }
+
+    uint64_t done_bytes = 0;
+    int rc = 0;
+
+    for (int i = 0; i < n; i++) {
+        const char *p = entries[i].path;
+        int want = ieq_str(p, "/UMD_DATA.BIN") || (strncmp(p, "/UMD_VIDEO/", 11) == 0) ||
+                   ieq_str(p, "/UMD_VIDEO");
+        if (!want) continue;
+
+        char dst[1280];
+        snprintf(dst, sizeof(dst), "%s%s", target_dir, p);
+
+        if (entries[i].is_dir) {
+            if (mkdir_p(dst) != 0) { rc = -1; break; }
+            continue;
+        }
+
+        /* Ensure parent directory exists */
+        char parent[1280];
+        snprintf(parent, sizeof(parent), "%s", dst);
+        char *sl = strrchr(parent, '/');
+        if (sl) {
+            *sl = '\0';
+            if (mkdir_p(parent) != 0) { rc = -1; break; }
+        }
+
+        if (cb && cb(done_bytes, total_bytes, p + 1, userdata) != 0) {
+            set_err(errbuf, errlen, "Import cancelled.");
+            rc = -1;
+            break;
+        }
+
+        if (fseeko(fp, (int64_t)entries[i].lba * UMD_ISO_SECTOR, SEEK_SET) != 0) {
+            rc = -1;
+            break;
+        }
+        FILE *of = fopen(dst, "wb");
+        if (!of) {
+            set_err(errbuf, errlen, "Failed to write extracted file.");
+            rc = -1;
+            break;
+        }
+
+        uint64_t left = entries[i].size;
+        uint64_t last_report = done_bytes;
+        while (left > 0) {
+            size_t to_read = left < chunk_sz ? (size_t)left : chunk_sz;
+            size_t got = fread(chunk, 1, to_read, fp);
+            if (got != to_read || fwrite(chunk, 1, got, of) != got) {
+                set_err(errbuf, errlen, "Disk read/write error during extraction.");
+                rc = -1;
+                break;
+            }
+            left -= got;
+            done_bytes += got;
+            if (cb && (done_bytes - last_report >= 4u * 1024u * 1024u || left == 0)) {
+                last_report = done_bytes;
+                if (cb(done_bytes, total_bytes, p + 1, userdata) != 0) {
+                    set_err(errbuf, errlen, "Import cancelled.");
+                    rc = -1;
+                    break;
+                }
+            }
+        }
+        fclose(of);
+        if (rc != 0) break;
+    }
+
+    free(chunk);
+    free(entries);
+    fclose(fp);
+
+    if (rc == 0 && out_dir && out_dir_cap > 0) {
+        snprintf(out_dir, out_dir_cap, "%s", target_dir);
+    }
+    return rc;
+#endif
+}
+
+int umd_disc_open_dir(const char *dir_path, umd_disc *out,
+                      char *errbuf, size_t errlen) {
+#ifdef _WIN32
+    (void)dir_path;
+    memset(out, 0, sizeof(*out));
+    set_err(errbuf, errlen, "umd_disc_open_dir is not supported on Windows.");
+    return -1;
+#else
+    memset(out, 0, sizeof(*out));
+    if (!dir_path || !*dir_path) {
+        set_err(errbuf, errlen, "Empty directory path.");
+        return -1;
+    }
+    snprintf(out->iso_path, sizeof out->iso_path, "%s", dir_path);
+
+    char path[1280];
+    size_t sz = 0;
+
+    snprintf(path, sizeof(path), "%s/UMD_DATA.BIN", dir_path);
+    uint8_t *b = read_whole_file(path, &sz);
+    if (b) { parse_umd_data(b, sz, &out->meta); free(b); }
+
+    snprintf(path, sizeof(path), "%s/UMD_VIDEO/PARAM.SFO", dir_path);
+    b = read_whole_file(path, &sz);
+    if (b) { parse_sfo(b, sz, &out->meta); free(b); }
+
+    snprintf(path, sizeof(path), "%s/UMD_VIDEO/ICON0.PNG", dir_path);
+    out->icon0_png = read_whole_file(path, &out->icon0_size);
+
+    snprintf(path, sizeof(path), "%s/UMD_VIDEO/PIC1.PNG", dir_path);
+    out->pic1_png = read_whole_file(path, &out->pic1_size);
+
+    snprintf(path, sizeof(path), "%s/UMD_VIDEO/PLAYLIST.UMD", dir_path);
+    b = read_whole_file(path, &sz);
+    if (b) {
+        umd_parse_playlist(b, sz, &out->playlists, &out->n_playlists);
+        free(b);
+    }
+
+    /* Scan STREAM/ for .MPS files */
+    char stream_dir[1200];
+    snprintf(stream_dir, sizeof(stream_dir), "%s/UMD_VIDEO/STREAM", dir_path);
+    DIR *sd = opendir(stream_dir);
+    if (!sd) {
+        set_err(errbuf, errlen, "Missing UMD_VIDEO/STREAM directory.");
+        umd_disc_close(out);
+        return -1;
+    }
+    int clip_cap = 16;
+    out->clips = (umd_clip *)calloc((size_t)clip_cap, sizeof(umd_clip));
+    struct dirent *de;
+    while ((de = readdir(sd)) != NULL) {
+        if (de->d_name[0] == '.' || !ieq_suffix(de->d_name, ".MPS")) continue;
+        char full[1400];
+        snprintf(full, sizeof(full), "%s/%s", stream_dir, de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (out->n_clips >= clip_cap) {
+            clip_cap *= 2;
+            umd_clip *nc = (umd_clip *)realloc(out->clips, (size_t)clip_cap * sizeof(umd_clip));
+            if (!nc) break;
+            out->clips = nc;
+        }
+        umd_clip *c = &out->clips[out->n_clips++];
+        memset(c, 0, sizeof(*c));
+        extract_stem(de->d_name, c->clip_name, sizeof(c->clip_name));
+        snprintf(c->mps_path, sizeof(c->mps_path), "%s", full);
+        c->mps_lba = 0;
+        c->mps_size = (uint64_t)st.st_size;
+    }
+    closedir(sd);
+
+    if (out->n_clips == 0) {
+        set_err(errbuf, errlen, "No .MPS streams found in extracted folder.");
+        umd_disc_close(out);
+        return -1;
+    }
+    if (out->n_clips > 1)
+        qsort(out->clips, (size_t)out->n_clips, sizeof(umd_clip), cmp_clip_name);
+
+    /* Attach CLIPINF/*.CLP files */
+    char clp_dir[1200];
+    snprintf(clp_dir, sizeof(clp_dir), "%s/UMD_VIDEO/CLIPINF", dir_path);
+    DIR *cd = opendir(clp_dir);
+    if (cd) {
+        while ((de = readdir(cd)) != NULL) {
+            if (de->d_name[0] == '.' || !ieq_suffix(de->d_name, ".CLP")) continue;
+            char stem[16];
+            extract_stem(de->d_name, stem, sizeof(stem));
+            int ci = umd_find_clip(out, stem);
+            if (ci >= 0) {
+                char full[1400];
+                snprintf(full, sizeof(full), "%s/%s", clp_dir, de->d_name);
+                b = read_whole_file(full, &sz);
+                if (b) { umd_parse_clp(b, sz, &out->clips[ci]); free(b); }
+            }
+        }
+        closedir(cd);
+    }
+
+    /* Load first RESOURCE/*.RCO */
+    char rco_dir[1200];
+    snprintf(rco_dir, sizeof(rco_dir), "%s/UMD_VIDEO/RESOURCE", dir_path);
+    DIR *rd = opendir(rco_dir);
+    if (rd) {
+        while ((de = readdir(rd)) != NULL) {
+            if (de->d_name[0] == '.' || !ieq_suffix(de->d_name, ".RCO")) continue;
+            char full[1400];
+            snprintf(full, sizeof(full), "%s/%s", rco_dir, de->d_name);
+            b = read_whole_file(full, &sz);
+            if (b) {
+                snprintf(out->rco_name, sizeof out->rco_name, "%s", de->d_name);
+                umd_parse_rco_pngs(b, sz, &out->rco_images, &out->n_rco_images);
+                free(b);
+                break;
+            }
+        }
+        closedir(rd);
+    }
+
+    for (int i = 0; i < out->n_playlists; i++) {
+        for (int j = 0; j < out->playlists[i].n_items; j++) {
+            umd_play_item *it = &out->playlists[i].items[j];
+            it->clip_index = umd_find_clip(out, it->clip_name);
+        }
+    }
+    return 0;
+#endif
+}
+
 void umd_disc_close(umd_disc *d) {
     if (!d) return;
     if (d->fp) fclose(d->fp);
@@ -758,7 +1108,13 @@ static int ensure_cap(uint8_t **buf, size_t *cap, size_t need) {
 int umd_demux_open(umd_demux *dm, FILE *fp, const umd_clip *clip,
                    int audio_sub_id, int sub_sub_id) {
     memset(dm, 0, sizeof(*dm));
-    dm->fp = fp;
+    if (clip->mps_path[0] != '\0') {
+        dm->own_fp = fopen(clip->mps_path, "rb");
+        if (!dm->own_fp) return -1;
+        dm->fp = dm->own_fp;
+    } else {
+        dm->fp = fp;
+    }
     dm->clip = clip;
     dm->total_sectors = (clip->mps_size + UMD_ISO_SECTOR - 1) / UMD_ISO_SECTOR;
     dm->audio_sub_id = audio_sub_id;
@@ -767,12 +1123,16 @@ int umd_demux_open(umd_demux *dm, FILE *fp, const umd_clip *clip,
     dm->sub_pts = -1;
     dm->read_buf_cap = 512; /* 1 MiB read-ahead for smooth streaming (esp. Android SAF) */
     dm->read_buf = (uint8_t *)malloc(dm->read_buf_cap * UMD_ISO_SECTOR);
-    if (!dm->read_buf) return -1;
+    if (!dm->read_buf) {
+        if (dm->own_fp) { fclose(dm->own_fp); dm->own_fp = NULL; }
+        return -1;
+    }
     return 0;
 }
 
 void umd_demux_close(umd_demux *dm) {
     if (!dm) return;
+    if (dm->own_fp) fclose(dm->own_fp);
     free(dm->read_buf);
     free(dm->vid_buf);
     free(dm->aud_acc);

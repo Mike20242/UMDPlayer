@@ -90,10 +90,3 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     enable_testing()
     add_subdirectory(tests)
 endif()
-
-# --- optional Linux GUI UMD Video player -------------------------------------
-
-option(PSPRECOMP_UMD_PLAYER "Build the native GUI UMD Video player (requires SDL3, FFmpeg, FreeType, Fontconfig)" ON)
-if(PSPRECOMP_UMD_PLAYER AND NOT WIN32)
-    add_subdirectory(tools/umdplayer)
-endif()

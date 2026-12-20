@@ -67,6 +67,7 @@ typedef struct {
 
 typedef struct {
     char             clip_name[16]; /* e.g. "00001" */
+    char             mps_path[1024];/* non-empty when opened from extracted folder */
     uint32_t         mps_lba;
     uint64_t         mps_size;
     uint32_t         clp_lba;
@@ -142,7 +143,25 @@ int  umd_disc_open(const char *iso_path, umd_disc *out, char *errbuf, size_t err
  * the fd is closed automatically. */
 int  umd_disc_open_fd(int fd, const char *display_name, umd_disc *out,
                       char *errbuf, size_t errlen);
+/* Open an already-extracted UMD Video directory (containing UMD_VIDEO/). */
+int  umd_disc_open_dir(const char *dir_path, umd_disc *out,
+                       char *errbuf, size_t errlen);
 void umd_disc_close(umd_disc *d);
+
+/* Progress callback during ISO extraction. Return non-zero to cancel. */
+typedef int (*umd_extract_cb)(uint64_t done_bytes, uint64_t total_bytes,
+                              const char *current_file, void *userdata);
+
+/* Validate and extract a UMD Video ISO (takes ownership of fd) into
+ * `<dest_root>/<catalog_id>/`.
+ * Returns:
+ *   0  on success (writes extracted dir path into out_dir if non-NULL)
+ *  -2  if the ISO is valid/invalid non-UMD-Video (e.g. a PSP game ISO)
+ *  -1  on I/O or extraction error */
+int  umd_extract_iso_fd(int fd, const char *dest_root,
+                        char *out_dir, size_t out_dir_cap,
+                        umd_extract_cb cb, void *userdata,
+                        char *errbuf, size_t errlen);
 
 /* Quick check: returns 1 if the open ISO contains a /UMD_VIDEO directory. */
 int  umd_is_video_iso(FILE *fp);
@@ -196,6 +215,7 @@ typedef struct {
 
 typedef struct {
     FILE           *fp;
+    FILE           *own_fp;         /* non-NULL when demuxing an extracted .MPS file */
     const umd_clip *clip;
     uint64_t        cur_sector;
     uint64_t        total_sectors;

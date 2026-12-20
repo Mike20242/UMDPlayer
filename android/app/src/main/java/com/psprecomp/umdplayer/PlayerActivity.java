@@ -78,8 +78,8 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     // Multi-threaded pipeline:
     //   demuxThread -> videoQueue -> videoInThread -> MediaCodec -> videoOutThread -> Surface
     //               -> audioQueue -> audioThread   -> AudioTrack (master clock!)
-    private final ArrayBlockingQueue<Packet> videoQueue = new ArrayBlockingQueue<>(32);
-    private final ArrayBlockingQueue<Packet> audioQueue = new ArrayBlockingQueue<>(32);
+    private final ArrayBlockingQueue<Packet> videoQueue = new ArrayBlockingQueue<>(96);
+    private final ArrayBlockingQueue<Packet> audioQueue = new ArrayBlockingQueue<>(96);
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean paused = new AtomicBoolean(false);
     private volatile boolean seekPending = false;
@@ -436,6 +436,8 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
         try {
             MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 720, 480);
+            fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);        // realtime priority
+            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);   // keep HW decoder clocked up
             MediaCodec codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
             codec.configure(fmt, surface, null, 0);
             codec.start();
@@ -757,35 +759,35 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
                 long ptsUs = bi.presentationTimeUs;
                 long masterUs = getMasterClockUs();
+                long nowNs = System.nanoTime();
                 long diffUs;
                 if (masterUs >= 0) {
                     diffUs = ptsUs - masterUs;
                     if (Math.abs(diffUs) > 1_500_000L) {
-                        // Major discontinuity: resync fallback
+                        // Major discontinuity (e.g., B-frame/edit jump): render immediately
                         diffUs = 0;
                     }
                 } else {
                     if (ptsBaseUs < 0 || wallStartNs == 0) {
                         ptsBaseUs = ptsUs;
-                        wallStartNs = System.nanoTime();
+                        wallStartNs = nowNs;
                     }
                     long targetNs = wallStartNs + (ptsUs - ptsBaseUs) * 1000L;
-                    diffUs = (targetNs - System.nanoTime()) / 1000L;
-                }
-
-                boolean render = true;
-                if (diffUs < -65_000L) {
-                    // Too late (>65ms behind audio): drop cleanly to catch up
-                    render = false;
-                } else if (diffUs > 3_000L && diffUs < 200_000L) {
-                    long waitMs = diffUs / 1000L;
-                    int waitNs = (int) ((diffUs % 1000L) * 1000L);
-                    Thread.sleep(waitMs, waitNs);
+                    diffUs = (targetNs - nowNs) / 1000L;
                 }
 
                 currentPtsSec = ptsUs / 1_000_000.0;
                 try {
-                    codec.releaseOutputBuffer(outIdx, render);
+                    if (diffUs < -80_000L) {
+                        // Far behind audio (>80ms): drop frame to snap right back in sync
+                        codec.releaseOutputBuffer(outIdx, false);
+                    } else if (diffUs > 10_000L && diffUs < 250_000L) {
+                        // Ahead of audio: let SurfaceFlinger present at the exact hardware VSync time
+                        long renderNs = nowNs + diffUs * 1000L;
+                        codec.releaseOutputBuffer(outIdx, renderNs);
+                    } else {
+                        codec.releaseOutputBuffer(outIdx, true);
+                    }
                 } catch (IllegalStateException ignored) {}
             } catch (InterruptedException ie) {
                 if (!running.get()) break;

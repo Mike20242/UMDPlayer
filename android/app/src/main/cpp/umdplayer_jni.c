@@ -39,12 +39,76 @@ static int       g_dm_open = 0;
 static int       g_active_clip = -1;
 static double    g_base_pts_sec = 1.0;
 
+#define PTS_Q_CAP 256
+typedef struct {
+    size_t  off;
+    int64_t pts_90k;
+} pts_tag;
+
 static uint8_t  *g_es_buf = NULL;
 static size_t    g_es_len = 0;
 static size_t    g_es_cap = 0;
-static int64_t   g_es_pts_90k = -1;
-static int64_t   g_es_next_pts_90k = -1;
+static int64_t   g_last_pts_90k = -1;
 static size_t    g_es_scan_pos = 0;
+static pts_tag   g_pts_q[PTS_Q_CAP];
+static int       g_pts_head = 0;
+static int       g_pts_count = 0;
+
+static void pts_q_clear(void) {
+    g_pts_head = 0;
+    g_pts_count = 0;
+    g_last_pts_90k = -1;
+}
+
+static void pts_q_push(size_t off, int64_t pts_90k) {
+    if (g_pts_count >= PTS_Q_CAP) {
+        g_pts_head = (g_pts_head + 1) % PTS_Q_CAP;
+        g_pts_count--;
+    }
+    int idx = (g_pts_head + g_pts_count) % PTS_Q_CAP;
+    g_pts_q[idx].off = off;
+    g_pts_q[idx].pts_90k = pts_90k;
+    g_pts_count++;
+}
+
+static int64_t pts_q_pop_for_au(size_t au_sz) {
+    int64_t found = -1;
+    while (g_pts_count > 0) {
+        pts_tag *t = &g_pts_q[g_pts_head];
+        if (t->off < au_sz) {
+            if (found < 0) found = t->pts_90k;
+            g_pts_head = (g_pts_head + 1) % PTS_Q_CAP;
+            g_pts_count--;
+        } else {
+            break;
+        }
+    }
+    /* Shift remaining tag offsets down by au_sz */
+    for (int i = 0; i < g_pts_count; i++) {
+        pts_tag *t = &g_pts_q[(g_pts_head + i) % PTS_Q_CAP];
+        t->off = (t->off >= au_sz) ? (t->off - au_sz) : 0;
+    }
+    if (found >= 0) {
+        g_last_pts_90k = found;
+        return found;
+    }
+    if (g_last_pts_90k >= 0) {
+        g_last_pts_90k += 3003;
+        return g_last_pts_90k;
+    }
+    return -1;
+}
+
+static void pts_q_shift_discard(size_t shift) {
+    while (g_pts_count > 0 && g_pts_q[g_pts_head].off < shift) {
+        g_pts_head = (g_pts_head + 1) % PTS_Q_CAP;
+        g_pts_count--;
+    }
+    for (int i = 0; i < g_pts_count; i++) {
+        pts_tag *t = &g_pts_q[(g_pts_head + i) % PTS_Q_CAP];
+        t->off -= shift;
+    }
+}
 
 static const AVCodec  *g_a_codec = NULL;
 static AVCodecContext *g_a_ctx   = NULL;
@@ -74,9 +138,8 @@ static void close_demux_locked(void) {
     }
     g_active_clip = -1;
     g_es_len = 0;
-    g_es_pts_90k = -1;
-    g_es_next_pts_90k = -1;
     g_es_scan_pos = 0;
+    pts_q_clear();
     if (g_a_ctx) { avcodec_free_context(&g_a_ctx); g_a_ctx = NULL; }
     g_a_sr = g_a_ch = g_a_fsz = 0;
 }
@@ -142,6 +205,84 @@ Java_com_psprecomp_umdplayer_UmdNative_openDiscFd(JNIEnv *env, jclass clazz, jin
     if (displayName) (*env)->ReleaseStringUTFChars(env, displayName, name);
     if (rc == 0) return NULL;
     return (*env)->NewStringUTF(env, err[0] ? err : "Failed to open UMD Video ISO.");
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_openDiscDir(JNIEnv *env, jclass clazz, jstring dirPath) {
+    (void)clazz;
+    const char *dir = dirPath ? (*env)->GetStringUTFChars(env, dirPath, NULL) : "";
+    char err[256] = { 0 };
+
+    pthread_mutex_lock(&g_mu);
+    close_disc_locked();
+    int rc = umd_disc_open_dir(dir, &g_disc, err, sizeof(err));
+    if (rc == 0) {
+        g_disc_loaded = 1;
+        LOGI("Opened extracted UMD Video: id=%s title=%s clips=%d playlists=%d",
+             g_disc.meta.disc_id, g_disc.meta.title, g_disc.n_clips, g_disc.n_playlists);
+    } else {
+        LOGE("openDiscDir failed: %s", err);
+    }
+    pthread_mutex_unlock(&g_mu);
+
+    if (dirPath) (*env)->ReleaseStringUTFChars(env, dirPath, dir);
+    if (rc == 0) return NULL;
+    return (*env)->NewStringUTF(env, err[0] ? err : "Failed to open extracted UMD Video.");
+}
+
+typedef struct {
+    JNIEnv   *env;
+    jobject   callback;
+    jmethodID mid;
+} extract_cb_ctx;
+
+static int on_extract_progress(uint64_t done, uint64_t total, const char *file, void *ud) {
+    extract_cb_ctx *ctx = (extract_cb_ctx *)ud;
+    if (!ctx || !ctx->callback || !ctx->mid) return 0;
+    jstring jfile = (*ctx->env)->NewStringUTF(ctx->env, file ? file : "");
+    jboolean cancel = (*ctx->env)->CallBooleanMethod(ctx->env, ctx->callback, ctx->mid,
+                                                     (jlong)done, (jlong)total, jfile);
+    (*ctx->env)->DeleteLocalRef(ctx->env, jfile);
+    return cancel ? 1 : 0;
+}
+
+/* Returns null on success (writes extracted dir into outDir[0]),
+ * "WRONG_ISO" on non-UMD-Video ISO, or error message otherwise. */
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_extractIsoFd(JNIEnv *env, jclass clazz,
+                                                    jint fd, jstring destRoot,
+                                                    jobject progressCb, jobjectArray outDir) {
+    (void)clazz;
+    const char *root = destRoot ? (*env)->GetStringUTFChars(env, destRoot, NULL) : "";
+    char extracted[1024] = { 0 };
+    char err[256] = { 0 };
+
+    extract_cb_ctx cctx;
+    memset(&cctx, 0, sizeof(cctx));
+    if (progressCb) {
+        jclass cls = (*env)->GetObjectClass(env, progressCb);
+        cctx.env = env;
+        cctx.callback = progressCb;
+        cctx.mid = (*env)->GetMethodID(env, cls, "onProgress", "(JJLjava/lang/String;)Z");
+        (*env)->DeleteLocalRef(env, cls);
+    }
+
+    int rc = umd_extract_iso_fd((int)fd, root, extracted, sizeof(extracted),
+                                progressCb ? on_extract_progress : NULL,
+                                progressCb ? &cctx : NULL,
+                                err, sizeof(err));
+    if (destRoot) (*env)->ReleaseStringUTFChars(env, destRoot, root);
+
+    if (rc == 0) {
+        if (outDir && (*env)->GetArrayLength(env, outDir) > 0) {
+            jstring jdir = (*env)->NewStringUTF(env, extracted);
+            (*env)->SetObjectArrayElement(env, outDir, 0, jdir);
+            (*env)->DeleteLocalRef(env, jdir);
+        }
+        return NULL;
+    }
+    if (rc == -2) return (*env)->NewStringUTF(env, "WRONG_ISO");
+    return (*env)->NewStringUTF(env, err[0] ? err : "Extraction failed.");
 }
 
 JNIEXPORT void JNICALL
@@ -464,9 +605,8 @@ Java_com_psprecomp_umdplayer_UmdNative_seekStream(JNIEnv *env, jclass clazz, jdo
         uint32_t sec = umd_clip_seek_sector(c, (uint32_t)((targetSec + g_base_pts_sec) * 90000.0), &act);
         umd_demux_seek_sector(&g_dm, sec);
         g_es_len = 0;
-        g_es_pts_90k = -1;
-        g_es_next_pts_90k = -1;
         g_es_scan_pos = 0;
+        pts_q_clear();
         if (g_a_ctx) avcodec_flush_buffers(g_a_ctx);
         landed = (double)act / 90000.0 - g_base_pts_sec;
         if (landed < 0.0) landed = 0.0;
@@ -518,6 +658,7 @@ static jint read_next_packet_locked(JNIEnv *env, uint8_t *out_direct, size_t out
                 if (a0 > 0) {
                     memmove(g_es_buf, g_es_buf + a0, g_es_len - (size_t)a0);
                     g_es_len -= (size_t)a0;
+                    pts_q_shift_discard((size_t)a0);
                     g_es_scan_pos = 4;
                 } else if (g_es_scan_pos < 4) {
                     g_es_scan_pos = 4;
@@ -528,8 +669,9 @@ static jint read_next_packet_locked(JNIEnv *env, uint8_t *out_direct, size_t out
                 if (a1 > 0) {
                     size_t au_sz = (size_t)a1;
                     int is_key = au_is_keyframe(g_es_buf, au_sz);
-                    int64_t pts_us = (g_es_pts_90k >= 0)
-                        ? (int64_t)(((double)g_es_pts_90k / 90000.0 - g_base_pts_sec) * 1000000.0)
+                    int64_t au_pts_90k = pts_q_pop_for_au(au_sz);
+                    int64_t pts_us = (au_pts_90k >= 0)
+                        ? (int64_t)(((double)au_pts_90k / 90000.0 - g_base_pts_sec) * 1000000.0)
                         : 0;
                     if (pts_us < 0) pts_us = 0;
 
@@ -546,12 +688,6 @@ static jint read_next_packet_locked(JNIEnv *env, uint8_t *out_direct, size_t out
                     memmove(g_es_buf, g_es_buf + au_sz, g_es_len - au_sz);
                     g_es_len -= au_sz;
                     g_es_scan_pos = 4;
-                    if (g_es_next_pts_90k >= 0) {
-                        g_es_pts_90k = g_es_next_pts_90k;
-                        g_es_next_pts_90k = -1;
-                    } else if (g_es_pts_90k >= 0) {
-                        g_es_pts_90k += 3003;
-                    }
 
                     meta[0] = 1;
                     meta[1] = pts_us;
@@ -561,6 +697,7 @@ static jint read_next_packet_locked(JNIEnv *env, uint8_t *out_direct, size_t out
                     g_es_scan_pos = (g_es_len > 4) ? (g_es_len - 4) : 4;
                 }
             } else {
+                pts_q_shift_discard(g_es_len);
                 g_es_len = 0;
                 g_es_scan_pos = 0;
             }
@@ -576,8 +713,7 @@ static jint read_next_packet_locked(JNIEnv *env, uint8_t *out_direct, size_t out
 
         if (up.type == UMD_PKT_VIDEO) {
             if (up.pts_90k >= 0) {
-                if (g_es_len == 0) g_es_pts_90k = up.pts_90k;
-                else if (g_es_next_pts_90k < 0) g_es_next_pts_90k = up.pts_90k;
+                pts_q_push(g_es_len, up.pts_90k);
             }
             if (ensure_buf(&g_es_buf, &g_es_cap, g_es_len + up.size) == 0) {
                 memcpy(g_es_buf + g_es_len, up.data, up.size);

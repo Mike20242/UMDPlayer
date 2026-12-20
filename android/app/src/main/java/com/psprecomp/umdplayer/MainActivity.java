@@ -2,7 +2,7 @@ package com.psprecomp.umdplayer;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.database.Cursor;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -10,8 +10,9 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
-import android.provider.OpenableColumns;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -19,40 +20,72 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
     private static final int REQ_OPEN_ISO = 1001;
+    private static final String PREFS_NAME = "umdplayer_prefs";
+    private static final String KEY_LAST_DIR = "last_disc_dir";
+    private static final String WRONG_ISO_MSG = "Hey! That's not the correct ISO! Try again!";
 
-    private static final int COL_BG       = Color.parseColor("#0D1017");
-    private static final int COL_PANEL    = Color.parseColor("#161B26");
-    private static final int COL_CARD     = Color.parseColor("#1E2534");
-    private static final int COL_BORDER   = Color.parseColor("#3A4862");
-    private static final int COL_ACCENT   = Color.parseColor("#3898FF");
-    private static final int COL_TEXT     = Color.parseColor("#F2F5FC");
-    private static final int COL_MUTED    = Color.parseColor("#9BA8C0");
+    // Modern dark cinema palette
+    private static final int COL_BG_TOP    = Color.parseColor("#0B0F18");
+    private static final int COL_BG_BOT    = Color.parseColor("#131C2E");
+    private static final int COL_GLASS     = Color.parseColor("#CC141B29");
+    private static final int COL_CARD      = Color.parseColor("#E61C2537");
+    private static final int COL_BORDER    = Color.parseColor("#33FFFFFF");
+    private static final int COL_BORDER_HI = Color.parseColor("#6656A6FF");
+    private static final int COL_ACCENT    = Color.parseColor("#3B8BFF");
+    private static final int COL_ACCENT_2  = Color.parseColor("#1F6FEB");
+    private static final int COL_DISABLED  = Color.parseColor("#2A3242");
+    private static final int COL_TEXT      = Color.parseColor("#F5F7FC");
+    private static final int COL_MUTED     = Color.parseColor("#9BAAC4");
+    private static final int COL_TEXT_DIS  = Color.parseColor("#657188");
+
+    private static final class DiscEntry {
+        final String catalogId;
+        final String dirPath;
+        DiscEntry(String catalogId, String dirPath) {
+            this.catalogId = catalogId;
+            this.dirPath = dirPath;
+        }
+    }
 
     private FrameLayout root;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final List<DiscEntry> library = new ArrayList<>();
+    private String selectedDir = null;
     private boolean discLoaded = false;
-    private int activeTab = 0; // 0=Playlists, 1=Episodes, 2=Audio/Subs, 3=RCO Art
+    private boolean inDiscMenu = false;
+    private int activeTab = 0; // 0=Playlists, 1=Episodes, 2=Setup, 3=RCO Art
     private int selAudioIdx = 0;
-    private int selSubIdx = -1; // -1 = Off
-    private String lastError = null;
+    private int selSubIdx = -1;
+    private final AtomicBoolean extracting = new AtomicBoolean(false);
+    private final AtomicBoolean cancelExtract = new AtomicBoolean(false);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         root = new FrameLayout(this);
-        root.setBackgroundColor(COL_BG);
+        root.setBackgroundColor(COL_BG_TOP);
         setContentView(root);
         UiUtil.hideSystemBars(this);
-        renderImportScreen();
+
+        scanLibraryAndAutoLoad();
+        renderHomeScreen();
     }
 
     @Override
@@ -64,9 +97,25 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        cancelExtract.set(true);
         if (isFinishing()) {
             UmdNative.closeDisc();
         }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (extracting.get()) {
+            cancelExtract.set(true);
+            return;
+        }
+        if (inDiscMenu) {
+            inDiscMenu = false;
+            renderHomeScreen();
+            return;
+        }
+        super.onBackPressed();
     }
 
     private int dp(float v) {
@@ -82,19 +131,77 @@ public class MainActivity extends Activity {
         return gd;
     }
 
+    private GradientDrawable gradientBg(int topCol, int botCol, float radiusDp) {
+        GradientDrawable gd = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, new int[]{topCol, botCol});
+        if (radiusDp > 0) gd.setCornerRadius(dp(radiusDp));
+        return gd;
+    }
+
+    private File getUmdRootDir() {
+        File base = getExternalFilesDir(null);
+        if (base == null) base = getFilesDir();
+        File umd = new File(base, "UMDPlayer");
+        if (!umd.exists()) //noinspection ResultOfMethodCallIgnored
+            umd.mkdirs();
+        return umd;
+    }
+
+    private void scanLibraryAndAutoLoad() {
+        library.clear();
+        File rootDir = getUmdRootDir();
+        File[] children = rootDir.listFiles();
+        if (children != null) {
+            Arrays.sort(children, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            for (File f : children) {
+                if (!f.isDirectory()) continue;
+                File umdDir = new File(f, "UMD_VIDEO");
+                File streamDir = new File(umdDir, "STREAM");
+                if (umdDir.isDirectory() && streamDir.isDirectory()) {
+                    library.add(new DiscEntry(f.getName(), f.getAbsolutePath()));
+                }
+            }
+        }
+
+        if (library.isEmpty()) {
+            selectedDir = null;
+            discLoaded = false;
+            return;
+        }
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String last = prefs.getString(KEY_LAST_DIR, null);
+        String pick = library.get(0).dirPath;
+        if (last != null) {
+            for (DiscEntry e : library) {
+                if (e.dirPath.equals(last)) { pick = last; break; }
+            }
+        }
+        loadExtractedDisc(pick);
+    }
+
+    private boolean loadExtractedDisc(String dirPath) {
+        String err = UmdNative.openDiscDir(dirPath);
+        if (err != null) {
+            discLoaded = false;
+            selectedDir = null;
+            return false;
+        }
+        selectedDir = dirPath;
+        discLoaded = true;
+        selAudioIdx = 0;
+        selSubIdx = -1;
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putString(KEY_LAST_DIR, dirPath).apply();
+        return true;
+    }
+
     private void pickIso() {
+        if (extracting.get()) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
         startActivityForResult(intent, REQ_OPEN_ISO);
-    }
-
-    private String queryDisplayName(Uri uri) {
-        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME},
-                null, null, null)) {
-            if (c != null && c.moveToFirst()) return c.getString(0);
-        } catch (Exception ignored) {}
-        return uri.getLastPathSegment() != null ? uri.getLastPathSegment() : "UMD.iso";
     }
 
     @Override
@@ -104,110 +211,369 @@ public class MainActivity extends Activity {
             return;
         }
         Uri uri = data.getData();
-        String name = queryDisplayName(uri);
         try {
             ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
             if (pfd == null) {
-                lastError = "Unable to open file descriptor for ISO.";
-                renderImportScreen();
+                Toast.makeText(this, WRONG_ISO_MSG, Toast.LENGTH_LONG).show();
                 return;
             }
             int fd = pfd.detachFd();
-            String err = UmdNative.openDiscFd(fd, name);
-            if (err != null) {
-                lastError = err;
-                discLoaded = false;
-                renderImportScreen();
-            } else {
-                lastError = null;
-                discLoaded = true;
-                activeTab = 0;
-                selAudioIdx = 0;
-                selSubIdx = -1;
-                renderMenuScreen();
-            }
+            startExtraction(fd);
         } catch (Exception e) {
-            lastError = "Error: " + e.getMessage();
-            renderImportScreen();
+            Toast.makeText(this, WRONG_ISO_MSG, Toast.LENGTH_LONG).show();
         }
     }
 
-    private void renderImportScreen() {
-        root.removeAllViews();
+    private void startExtraction(int fd) {
+        extracting.set(true);
+        cancelExtract.set(false);
 
-        LinearLayout center = new LinearLayout(this);
-        center.setOrientation(LinearLayout.VERTICAL);
-        center.setGravity(Gravity.CENTER);
-        center.setPadding(dp(24), dp(24), dp(24), dp(24));
+        // Sleek extraction progress overlay
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(Color.parseColor("#CC070A12"));
+        overlay.setClickable(true);
 
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setBackground(roundBg(COL_PANEL, COL_BORDER, 16));
-        card.setPadding(dp(28), dp(36), dp(28), dp(32));
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setBackground(roundBg(COL_CARD, COL_BORDER_HI, 18));
+        box.setPadding(dp(28), dp(24), dp(28), dp(22));
 
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(R.drawable.ic_launcher);
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(84), dp(84));
-        ilp.bottomMargin = dp(18);
-        card.addView(icon, ilp);
+        TextView heading = new TextView(this);
+        heading.setText("Importing UMD Video...");
+        heading.setTextColor(COL_TEXT);
+        heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(heading);
 
-        TextView title = new TextView(this);
-        title.setText("UMDPlayer");
-        title.setTextColor(COL_TEXT);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(title);
-
-        TextView tag = new TextView(this);
-        tag.setText("Experimental PSP UMD Video Player");
-        tag.setTextColor(COL_ACCENT);
-        tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+        TextView fileTv = new TextView(this);
+        fileTv.setText("Validating ISO structure...");
+        fileTv.setTextColor(COL_MUTED);
+        fileTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.topMargin = dp(4);
-        tlp.bottomMargin = dp(16);
-        card.addView(tag, tlp);
+        flp.topMargin = dp(8);
+        flp.bottomMargin = dp(14);
+        box.addView(fileTv, flp);
 
-        TextView desc = new TextView(this);
-        desc.setText("Import a PSP UMD Video disc image (.iso) to browse its menus and watch with hardware H.264 video, ATRAC3+ audio, and PNG subtitles.");
-        desc.setTextColor(COL_MUTED);
-        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        desc.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dlp.bottomMargin = dp(24);
-        card.addView(desc, dlp);
+        ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pb.setMax(1000);
+        pb.setProgress(0);
+        box.addView(pb, new LinearLayout.LayoutParams(dp(420), dp(12)));
 
-        Button openBtn = new Button(this);
-        openBtn.setText("Open UMD Video ISO...");
-        openBtn.setAllCaps(false);
-        openBtn.setTextColor(Color.WHITE);
-        openBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        openBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        openBtn.setBackground(roundBg(COL_ACCENT, 0, 12));
-        openBtn.setPadding(dp(28), dp(14), dp(28), dp(14));
-        openBtn.setOnClickListener(v -> pickIso());
-        card.addView(openBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView pctTv = new TextView(this);
+        pctTv.setText("0%");
+        pctTv.setTextColor(COL_ACCENT);
+        pctTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.topMargin = dp(10);
+        plp.bottomMargin = dp(14);
+        box.addView(pctTv, plp);
 
-        if (lastError != null) {
-            TextView errTv = new TextView(this);
-            errTv.setText(lastError);
-            errTv.setTextColor(Color.parseColor("#FFB4B4"));
-            errTv.setBackground(roundBg(Color.parseColor("#48181C"), Color.parseColor("#C84646"), 10));
-            errTv.setPadding(dp(14), dp(10), dp(14), dp(10));
-            errTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            elp.topMargin = dp(16);
-            card.addView(errTv, elp);
+        Button cancelBtn = new Button(this);
+        cancelBtn.setText("Cancel");
+        cancelBtn.setAllCaps(false);
+        cancelBtn.setTextColor(COL_TEXT);
+        cancelBtn.setBackground(roundBg(COL_DISABLED, COL_BORDER, 10));
+        cancelBtn.setPadding(dp(22), dp(8), dp(22), dp(8));
+        cancelBtn.setOnClickListener(v -> cancelExtract.set(true));
+        box.addView(cancelBtn);
+
+        overlay.addView(box, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        root.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        String destRoot = getUmdRootDir().getAbsolutePath();
+        new Thread(() -> {
+            String[] outDir = new String[1];
+            String err = UmdNative.extractIsoFd(fd, destRoot, (done, total, curFile) -> {
+                if (cancelExtract.get()) return true;
+                int prog = (total > 0) ? (int) Math.min(1000L, (done * 1000L) / total) : 0;
+                double doneMb = done / (1024.0 * 1024.0);
+                double totMb = total / (1024.0 * 1024.0);
+                uiHandler.post(() -> {
+                    pb.setProgress(prog);
+                    fileTv.setText(curFile);
+                    pctTv.setText(String.format(Locale.US, "%.1f%%  (%.1f / %.1f MB)",
+                            prog / 10.0, doneMb, totMb));
+                });
+                return false;
+            }, outDir);
+
+            uiHandler.post(() -> {
+                extracting.set(false);
+                root.removeView(overlay);
+                if (err != null) {
+                    if ("WRONG_ISO".equals(err)) {
+                        Toast.makeText(this, WRONG_ISO_MSG, Toast.LENGTH_LONG).show();
+                    } else {
+                        Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+                    }
+                    return;
+                }
+                scanLibraryAndAutoLoad();
+                if (outDir[0] != null) loadExtractedDisc(outDir[0]);
+                inDiscMenu = false;
+                Toast.makeText(this, "Imported to UMDPlayer/" + UmdNative.getDiscId(),
+                        Toast.LENGTH_SHORT).show();
+                renderHomeScreen();
+            });
+        }, "UMDExtract").start();
+    }
+
+    private void addBackdrop() {
+        View grad = new View(this);
+        grad.setBackground(gradientBg(COL_BG_TOP, COL_BG_BOT, 0));
+        root.addView(grad, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (discLoaded) {
+            byte[] pic1 = UmdNative.getPic1Png();
+            if (pic1 != null) {
+                Bitmap bm = BitmapFactory.decodeByteArray(pic1, 0, pic1.length);
+                if (bm != null) {
+                    ImageView bg = new ImageView(this);
+                    bg.setImageBitmap(bm);
+                    bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    bg.setAlpha(0.32f);
+                    root.addView(bg, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                }
+            }
         }
 
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        center.addView(card, clp);
-        root.addView(center, new FrameLayout.LayoutParams(
+        // Soft horizontal scrim so text and buttons stay super crisp
+        GradientDrawable scrim = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{ Color.parseColor("#E60A0E17"), Color.parseColor("#990A0E17"), Color.parseColor("#CC0A0E17") });
+        View scrimView = new View(this);
+        scrimView.setBackground(scrim);
+        root.addView(scrimView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private Button makePrimaryButton(String text, boolean primary, boolean enabled, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setEnabled(enabled);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        b.setPadding(dp(22), dp(13), dp(22), dp(13));
+
+        if (!enabled) {
+            b.setTextColor(COL_TEXT_DIS);
+            b.setBackground(roundBg(COL_DISABLED, Color.parseColor("#1FFFFFFF"), 12));
+            b.setAlpha(0.7f);
+        } else if (primary) {
+            b.setTextColor(Color.WHITE);
+            b.setBackground(gradientBg(COL_ACCENT, COL_ACCENT_2, 12));
+        } else {
+            b.setTextColor(COL_TEXT);
+            b.setBackground(roundBg(COL_CARD, COL_BORDER, 12));
+        }
+        b.setOnClickListener(listener);
+        return b;
+    }
+
+    /** Modern landscape home screen with 3 core buttons: Import ISO, Play Movie, Exit. */
+    private void renderHomeScreen() {
+        root.removeAllViews();
+        addBackdrop();
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(34), dp(24), dp(34), dp(20));
+
+        // Main 2-column row
+        LinearLayout mainRow = new LinearLayout(this);
+        mainRow.setOrientation(LinearLayout.HORIZONTAL);
+        mainRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        // Left column: Brand + 3 hero buttons
+        LinearLayout leftCol = new LinearLayout(this);
+        leftCol.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout brandRow = new LinearLayout(this);
+        brandRow.setOrientation(LinearLayout.HORIZONTAL);
+        brandRow.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_launcher);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        llp.rightMargin = dp(12);
+        brandRow.addView(logo, llp);
+
+        LinearLayout brandText = new LinearLayout(this);
+        brandText.setOrientation(LinearLayout.VERTICAL);
+        TextView appTitle = new TextView(this);
+        appTitle.setText("UMDPlayer");
+        appTitle.setTextColor(COL_TEXT);
+        appTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 27);
+        appTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        brandText.addView(appTitle);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText("PSP UMD Video Player • Powered by psprecomp");
+        subtitle.setTextColor(COL_MUTED);
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        brandText.addView(subtitle);
+        brandRow.addView(brandText);
+
+        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brLp.bottomMargin = dp(24);
+        leftCol.addView(brandRow, brLp);
+
+        Button importBtn = makePrimaryButton("Import ISO", false, true, v -> pickIso());
+        LinearLayout.LayoutParams b1Lp = new LinearLayout.LayoutParams(dp(270), ViewGroup.LayoutParams.WRAP_CONTENT);
+        b1Lp.bottomMargin = dp(12);
+        leftCol.addView(importBtn, b1Lp);
+
+        Button playBtn = makePrimaryButton("Play Movie", true, discLoaded, v -> {
+            inDiscMenu = true;
+            activeTab = 0;
+            renderDiscMenuScreen();
+        });
+        LinearLayout.LayoutParams b2Lp = new LinearLayout.LayoutParams(dp(270), ViewGroup.LayoutParams.WRAP_CONTENT);
+        b2Lp.bottomMargin = dp(12);
+        leftCol.addView(playBtn, b2Lp);
+
+        Button exitBtn = makePrimaryButton("Exit", false, true, v -> {
+            UmdNative.closeDisc();
+            finishAffinity();
+        });
+        LinearLayout.LayoutParams b3Lp = new LinearLayout.LayoutParams(dp(270), ViewGroup.LayoutParams.WRAP_CONTENT);
+        leftCol.addView(exitBtn, b3Lp);
+
+        mainRow.addView(leftCol, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Right column: Modern glass disc preview card
+        View spacer = new View(this);
+        mainRow.addView(spacer, new LinearLayout.LayoutParams(dp(36), 1));
+
+        LinearLayout previewCard = new LinearLayout(this);
+        previewCard.setOrientation(LinearLayout.VERTICAL);
+        previewCard.setBackground(roundBg(COL_GLASS, discLoaded ? COL_BORDER_HI : COL_BORDER, 18));
+        previewCard.setPadding(dp(22), dp(20), dp(22), dp(20));
+
+        if (discLoaded) {
+            byte[] icon0 = UmdNative.getIcon0Png();
+            if (icon0 != null) {
+                Bitmap bm = BitmapFactory.decodeByteArray(icon0, 0, icon0.length);
+                if (bm != null) {
+                    ImageView iv = new ImageView(this);
+                    iv.setImageBitmap(bm);
+                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(138));
+                    ilp.bottomMargin = dp(14);
+                    previewCard.addView(iv, ilp);
+                }
+            }
+            TextView discTitle = new TextView(this);
+            discTitle.setText(UmdNative.getTitle());
+            discTitle.setTextColor(COL_TEXT);
+            discTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+            discTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            previewCard.addView(discTitle);
+
+            TextView meta = new TextView(this);
+            meta.setText(String.format(Locale.US, "%s  •  Sys %s  •  %d playlists  •  %d streams",
+                    UmdNative.getDiscId(), UmdNative.getSystemVer(),
+                    UmdNative.getPlaylistCount(), UmdNative.getClipCount()));
+            meta.setTextColor(COL_MUTED);
+            meta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mlp.topMargin = dp(4);
+            previewCard.addView(meta, mlp);
+
+            TextView savedHint = new TextView(this);
+            savedHint.setText("Saved in UMDPlayer/" + UmdNative.getDiscId());
+            savedHint.setTextColor(COL_ACCENT);
+            savedHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            slp.topMargin = dp(8);
+            previewCard.addView(savedHint, slp);
+        } else {
+            previewCard.setGravity(Gravity.CENTER);
+            TextView emptyIcon = new TextView(this);
+            emptyIcon.setText("UMD");
+            emptyIcon.setTextColor(COL_ACCENT);
+            emptyIcon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+            emptyIcon.setTypeface(Typeface.DEFAULT_BOLD);
+            previewCard.addView(emptyIcon);
+
+            TextView emptyTitle = new TextView(this);
+            emptyTitle.setText("No UMD Video Imported Yet");
+            emptyTitle.setTextColor(COL_TEXT);
+            emptyTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+            emptyTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            LinearLayout.LayoutParams etlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            etlp.topMargin = dp(10);
+            previewCard.addView(emptyTitle, etlp);
+
+            TextView emptySub = new TextView(this);
+            emptySub.setText("Tap \"Import ISO\" to extract a UMD Video disc into UMDPlayer/. It will be remembered automatically.");
+            emptySub.setTextColor(COL_MUTED);
+            emptySub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            emptySub.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams eslp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            eslp.topMargin = dp(6);
+            previewCard.addView(emptySub, eslp);
+        }
+
+        mainRow.addView(previewCard, new LinearLayout.LayoutParams(0, dp(250), 1f));
+        container.addView(mainRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Bottom library selector strip (shows remembered extracted discs)
+        if (!library.isEmpty()) {
+            HorizontalScrollView hsv = new HorizontalScrollView(this);
+            hsv.setHorizontalScrollBarEnabled(false);
+            LinearLayout strip = new LinearLayout(this);
+            strip.setOrientation(LinearLayout.HORIZONTAL);
+            strip.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView libLbl = new TextView(this);
+            libLbl.setText("LIBRARY  ");
+            libLbl.setTextColor(COL_MUTED);
+            libLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            libLbl.setTypeface(Typeface.DEFAULT_BOLD);
+            strip.addView(libLbl);
+
+            for (DiscEntry e : library) {
+                boolean active = e.dirPath.equals(selectedDir);
+                TextView chip = new TextView(this);
+                chip.setText(e.catalogId);
+                chip.setTextColor(active ? Color.WHITE : COL_MUTED);
+                chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                chip.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                chip.setBackground(roundBg(active ? COL_ACCENT : COL_CARD,
+                        active ? COL_ACCENT : COL_BORDER, 16));
+                chip.setPadding(dp(14), dp(6), dp(14), dp(6));
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                clp.rightMargin = dp(8);
+                chip.setOnClickListener(v -> {
+                    loadExtractedDisc(e.dirPath);
+                    renderHomeScreen();
+                });
+                strip.addView(chip, clp);
+            }
+            hsv.addView(strip);
+            container.addView(hsv, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        root.addView(container, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
@@ -272,22 +638,10 @@ public class MainActivity extends Activity {
         startActivity(it);
     }
 
-    private void renderMenuScreen() {
+    /** Disc menu shown after tapping "Play Movie": Playlists, Episodes, Setup, RCO Art. */
+    private void renderDiscMenuScreen() {
         root.removeAllViews();
-
-        // Background PIC1.PNG
-        byte[] pic1 = UmdNative.getPic1Png();
-        if (pic1 != null) {
-            Bitmap bm = BitmapFactory.decodeByteArray(pic1, 0, pic1.length);
-            if (bm != null) {
-                ImageView bg = new ImageView(this);
-                bg.setImageBitmap(bm);
-                bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                bg.setAlpha(0.28f);
-                root.addView(bg, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            }
-        }
+        addBackdrop();
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -296,56 +650,44 @@ public class MainActivity extends Activity {
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.setBackgroundColor(Color.parseColor("#DD0E131D"));
-        hdr.setPadding(dp(16), dp(14), dp(16), dp(14));
+        hdr.setBackgroundColor(Color.parseColor("#CC0D121D"));
+        hdr.setPadding(dp(20), dp(12), dp(20), dp(12));
 
-        byte[] icon0 = UmdNative.getIcon0Png();
-        if (icon0 != null) {
-            Bitmap bm = BitmapFactory.decodeByteArray(icon0, 0, icon0.length);
-            if (bm != null) {
-                ImageView iv = new ImageView(this);
-                iv.setImageBitmap(bm);
-                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(92), dp(52));
-                ilp.rightMargin = dp(12);
-                hdr.addView(iv, ilp);
-            }
-        }
+        Button backBtn = new Button(this);
+        backBtn.setText("← Home");
+        backBtn.setAllCaps(false);
+        backBtn.setTextColor(COL_TEXT);
+        backBtn.setBackground(roundBg(COL_CARD, COL_BORDER, 8));
+        backBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        backBtn.setOnClickListener(v -> {
+            inDiscMenu = false;
+            renderHomeScreen();
+        });
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.rightMargin = dp(14);
+        hdr.addView(backBtn, blp);
 
-        LinearLayout metaCol = new LinearLayout(this);
-        metaCol.setOrientation(LinearLayout.VERTICAL);
         TextView titleTv = new TextView(this);
         titleTv.setText(UmdNative.getTitle());
         titleTv.setTextColor(COL_TEXT);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        metaCol.addView(titleTv);
+        hdr.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView subTv = new TextView(this);
-        String rco = UmdNative.getRcoName();
-        subTv.setText(String.format(Locale.US, "%s • Sys %s • %d playlists%s",
-                UmdNative.getDiscId(), UmdNative.getSystemVer(), UmdNative.getPlaylistCount(),
-                rco.isEmpty() ? "" : (" • " + rco)));
-        subTv.setTextColor(COL_MUTED);
-        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        metaCol.addView(subTv);
-        hdr.addView(metaCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button openBtn = new Button(this);
-        openBtn.setText("ISO");
-        openBtn.setAllCaps(false);
-        openBtn.setTextColor(COL_TEXT);
-        openBtn.setBackground(roundBg(COL_CARD, COL_BORDER, 8));
-        openBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
-        openBtn.setOnClickListener(v -> pickIso());
-        hdr.addView(openBtn);
+        TextView idBadge = new TextView(this);
+        idBadge.setText(UmdNative.getDiscId());
+        idBadge.setTextColor(COL_ACCENT);
+        idBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        idBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        hdr.addView(idBadge);
         page.addView(hdr);
 
         // Tabs bar
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.setPadding(dp(12), dp(10), dp(12), dp(8));
-        String[] tabNames = {"Playlists", "Episodes", "Setup", "RCO Art"};
+        tabs.setPadding(dp(20), dp(10), dp(20), dp(8));
+        String[] tabNames = {"Playlists", "Episodes", "Audio & Subs", "RCO Art"};
         for (int i = 0; i < 4; i++) {
             final int ti = i;
             TextView tv = new TextView(this);
@@ -354,7 +696,7 @@ public class MainActivity extends Activity {
             tv.setTextColor(COL_TEXT);
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             tv.setTypeface(activeTab == i ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            tv.setBackground(roundBg(activeTab == i ? COL_ACCENT : COL_PANEL,
+            tv.setBackground(roundBg(activeTab == i ? COL_ACCENT : COL_GLASS,
                     activeTab == i ? COL_ACCENT : COL_BORDER, 8));
             tv.setPadding(dp(8), dp(9), dp(8), dp(9));
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
@@ -362,7 +704,7 @@ public class MainActivity extends Activity {
             if (i < 3) tlp.rightMargin = dp(8);
             tv.setOnClickListener(v -> {
                 activeTab = ti;
-                renderMenuScreen();
+                renderDiscMenuScreen();
             });
             tabs.addView(tv, tlp);
         }
@@ -371,7 +713,7 @@ public class MainActivity extends Activity {
         ScrollView sv = new ScrollView(this);
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(12), dp(4), dp(12), dp(24));
+        body.setPadding(dp(20), dp(4), dp(20), dp(24));
 
         if (activeTab == 0) {
             int n = UmdNative.getPlaylistCount();
@@ -390,6 +732,8 @@ public class MainActivity extends Activity {
             }
         } else if (activeTab == 1) {
             int n = UmdNative.getPlaylistCount();
+            GridLayout grid = new GridLayout(this);
+            grid.setColumnCount(2);
             for (int i = 0; i < n; i++) {
                 String raw = UmdNative.getPlaylistName(i);
                 if (!raw.contains("_Ep")) continue;
@@ -398,10 +742,16 @@ public class MainActivity extends Activity {
                 double start = UmdNative.getPlaylistStartSec(i);
                 double dur = UmdNative.getPlaylistDurationSec(i);
                 String disp = prettyPlName(raw);
-                body.addView(makeRow(disp,
-                        "Starts " + fmtTime(start) + "  •  Length " + fmtTime(dur),
-                        "▶ Watch", v -> launchPlayback(ci, start, disp)));
+                View row = makeRow(disp,
+                        fmtTime(start) + "  •  " + fmtTime(dur),
+                        "▶", v -> launchPlayback(ci, start, disp));
+                GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+                glp.width = 0;
+                glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+                glp.setMargins(dp(4), dp(4), dp(4), dp(4));
+                grid.addView(row, glp);
             }
+            body.addView(grid);
         } else if (activeTab == 2) {
             int mc = UmdNative.getMainClipIndex();
             String[] aud = UmdNative.getClipAudioTracks(mc);
@@ -410,31 +760,31 @@ public class MainActivity extends Activity {
             body.addView(makeSectionHeader("Audio Track (ATRAC3+)"));
             for (int i = 0; i < aud.length; i++) {
                 final int ai = i;
-                boolean sel = (selAudioIdx == i);
-                body.addView(makeChoiceRow("Track " + (i + 1) + ": " + langLabel(aud[i]), sel, v -> {
-                    selAudioIdx = ai;
-                    renderMenuScreen();
-                }));
+                body.addView(makeChoiceRow("Track " + (i + 1) + ": " + langLabel(aud[i]),
+                        selAudioIdx == i, v -> {
+                            selAudioIdx = ai;
+                            renderDiscMenuScreen();
+                        }));
             }
 
             body.addView(makeSectionHeader("Subtitle Track (PNG)"));
             body.addView(makeChoiceRow("Off", selSubIdx < 0, v -> {
                 selSubIdx = -1;
-                renderMenuScreen();
+                renderDiscMenuScreen();
             }));
             for (int i = 0; i < sub.length; i++) {
                 final int si = i;
-                boolean sel = (selSubIdx == i);
-                body.addView(makeChoiceRow("Sub " + (i + 1) + ": " + langLabel(sub[i]), sel, v -> {
-                    selSubIdx = si;
-                    renderMenuScreen();
-                }));
+                body.addView(makeChoiceRow("Sub " + (i + 1) + ": " + langLabel(sub[i]),
+                        selSubIdx == i, v -> {
+                            selSubIdx = si;
+                            renderDiscMenuScreen();
+                        }));
             }
         } else {
             int rn = UmdNative.getRcoImageCount();
             body.addView(makeSectionHeader(UmdNative.getRcoName() + " (" + rn + " PNG textures)"));
             GridLayout grid = new GridLayout(this);
-            grid.setColumnCount(2);
+            grid.setColumnCount(3);
             for (int i = 0; i < rn; i++) {
                 byte[] png = UmdNative.getRcoImagePng(i);
                 LinearLayout tile = new LinearLayout(this);
@@ -450,7 +800,7 @@ public class MainActivity extends Activity {
                         iv.setImageBitmap(bm);
                         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                         tile.addView(iv, new LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+                                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
                     }
                 }
                 TextView lbl = new TextView(this);
@@ -480,12 +830,12 @@ public class MainActivity extends Activity {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(COL_TEXT);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(12);
-        lp.bottomMargin = dp(8);
+        lp.topMargin = dp(10);
+        lp.bottomMargin = dp(6);
         tv.setLayoutParams(lp);
         return tv;
     }
@@ -494,8 +844,8 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackground(roundBg(COL_PANEL, COL_BORDER, 10));
-        row.setPadding(dp(16), dp(14), dp(16), dp(14));
+        row.setBackground(roundBg(COL_CARD, COL_BORDER, 10));
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
         row.setOnClickListener(onClick);
 
         LinearLayout left = new LinearLayout(this);
@@ -503,7 +853,7 @@ public class MainActivity extends Activity {
         TextView t = new TextView(this);
         t.setText(title);
         t.setTextColor(COL_TEXT);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         t.setTypeface(Typeface.DEFAULT_BOLD);
         left.addView(t);
 
@@ -532,11 +882,11 @@ public class MainActivity extends Activity {
         TextView tv = new TextView(this);
         tv.setText((selected ? "●  " : "○  ") + label);
         tv.setTextColor(COL_TEXT);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         tv.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        tv.setBackground(roundBg(selected ? COL_ACCENT : COL_PANEL,
+        tv.setBackground(roundBg(selected ? COL_ACCENT : COL_CARD,
                 selected ? COL_ACCENT : COL_BORDER, 10));
-        tv.setPadding(dp(16), dp(14), dp(16), dp(14));
+        tv.setPadding(dp(16), dp(12), dp(16), dp(12));
         tv.setOnClickListener(onClick);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);

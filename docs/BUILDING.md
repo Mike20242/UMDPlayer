@@ -1,49 +1,6 @@
 # Building UMDPlayer
 
-## Linux (Core Library, CLI, and GUI Player)
-
-### Prerequisites
-
-- CMake ≥ 3.16 and a C11 compiler (`gcc` or `clang`)
-- For the optional GUI player (`tools/umdplayer/`):
-  - `pkg-config`
-  - `sdl3`
-  - `libavcodec`, `libavutil`, `libswscale`, `libswresample` (FFmpeg)
-  - `freetype2`, `fontconfig` (plus a CJK font such as `Noto Sans CJK JP` for Japanese titles)
-
-If any GUI dependency is missing, CMake skips `psprecomp-umdplayer` and still builds the zero-dependency core library, `allegrexrecomp`, and unit tests.
-
-### Build & Test
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure
-```
-
-To build without the GUI player explicitly:
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPSPRECOMP_UMD_PLAYER=OFF
-cmake --build build -j$(nproc)
-```
-
-### Run
-
-```bash
-# Launch the GUI (prompts to import a UMD Video ISO)
-./build/tools/umdplayer/psprecomp-umdplayer
-
-# Or open an ISO directly
-./build/tools/umdplayer/psprecomp-umdplayer "/path/to/UMD_VIDEO.iso"
-
-# Inspect a UMD Video ISO from the CLI
-./build/tools/allegrexrecomp/allegrexrecomp info "/path/to/UMD_VIDEO.iso"
-```
-
----
-
-## Android (`UMDPlayer`, experimental `arm64-v8a`)
+## Android (`UMDPlayer`, `arm64-v8a`)
 
 ### Prerequisites
 
@@ -56,18 +13,16 @@ cmake --build build -j$(nproc)
 
 ### 1. Build the minimal LGPL ATRAC3+ decoder
 
-This downloads FFmpeg 7.1.1 into a temporary work directory and builds a single ~774 KB 16 KB-page-aligned `arm64-v8a` shared library (`libavcodec_atrac3p.so`) containing **only** the `atrac3p` decoder:
+Downloads FFmpeg 7.1.1 into a temporary directory and builds a single ~774 KB 16 KB-page-aligned `arm64-v8a` shared library (`libavcodec_atrac3p.so`) containing **only** the `atrac3p` decoder:
 
 ```bash
 ANDROID_NDK_HOME=/path/to/ndk/27.2.12479018 \
   bash android/scripts/build_ffmpeg_atrac3p.sh
 ```
 
-The script writes:
+Outputs (git-ignored):
 - `android/app/src/main/jniLibs/arm64-v8a/libavcodec_atrac3p.so`
 - `android/third_party/ffmpeg-include/`
-
-Both directories are git-ignored so generated binaries and upstream headers are not committed.
 
 ### 2. Build & Install the APK
 
@@ -77,4 +32,23 @@ ANDROID_HOME=/path/to/Android/Sdk \
 gradle -p android assembleDebug
 
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+---
+
+## Core Library, CLI & Unit Tests (Desktop)
+
+### Prerequisites
+
+- CMake ≥ 3.16 and a C11 compiler (`gcc` or `clang`) — **zero external dependencies**.
+
+### Build & Test
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+ctest --test-dir build --output-on-failure
+
+# Inspect a UMD Video ISO from the CLI
+./build/tools/allegrexrecomp/allegrexrecomp info "/path/to/UMD_VIDEO.iso"
 ```

@@ -1,50 +1,44 @@
 # Architecture
 
-UMDPlayer keeps all UMD Video container parsing and MPEG-PS demuxing in a single zero-dependency C11 module shared by the CLI, the Linux GUI player, and the Android port.
+UMDPlayer keeps all UMD Video container parsing, extraction, and MPEG-PS demuxing in a single zero-dependency C11 module shared by the CLI and the Android app.
 
-```
+```text
                          ┌─────────────────────────────────────┐
    UMD Video .iso ──────►│  src/umd_video.c  (pure C11, MIT)   │
-   (path or POSIX fd)    │  ISO9660 · SFO · UMDV0088 · CLPI    │
-                         │  RCO (\0PRF) PNGs · .MPS demuxer    │
-                         └───────┬──────────┬──────────┬───────┘
-                                 │          │          │
-             ┌───────────────────┘          │          └────────────────────┐
-             ▼                              ▼                               ▼
-   tools/allegrexrecomp/           tools/umdplayer/                    android/
-   `allegrexrecomp info`           Linux GUI Player            Experimental Android App
-   CLI disc inspector              SDL3 + FFmpeg + FT2         JNI + MediaCodec + AudioTrack
+   or extracted dir      │  ISO9660 · SFO · UMDV0088 · CLPI    │
+                         │  RCO (\0PRF) PNGs · Extractor       │
+                         │  Direct & ISO .MPS demuxer          │
+                         └──────────┬──────────────────┬───────┘
+                                    │                  │
+                      ┌─────────────┘                  └──────────────┐
+                      ▼                                               ▼
+            tools/allegrexrecomp/                                 android/
+            `allegrexrecomp info`                            Android UMDPlayer
+            CLI disc inspector                     JNI + MediaCodec + AudioTrack
 ```
 
 ## 1. Core Library (`include/psprecomp/umd_video.h`, `src/umd_video.c`)
 
-- Compiled into the `psprecomp` static library on desktop and directly into `libumdplayer_jni.so` on Android.
-- Uses 64-bit offsets (`fseeko` / `_FILE_OFFSET_BITS 64`) so 1.7 GB+ ISOs stream directly without extraction.
-- Uses a **1 MB read-ahead buffer** (`read_buf_cap = 512` sectors) for smooth sequential reads, especially across Android's Storage Access Framework (`content://`) descriptors.
-- Exposes:
-  - `umd_disc_open` / `umd_disc_open_fd` / `umd_disc_close`
-  - `umd_parse_playlist`, `umd_parse_clp`, `umd_parse_rco_pngs`, `umd_parse_atrac3p_hdr`
-  - `umd_clip_seek_sector` (binary search over the `.CLP` EP keyframe map)
-  - `umd_demux_open` / `umd_demux_seek_sector` / `umd_demux_next`
+- Compiled into the `psprecomp` static library for desktop tests/CLI and directly into `libumdplayer_jni.so` on Android.
+- Uses 64-bit offsets (`fseeko` / `_FILE_OFFSET_BITS 64`) and a **1 MB read-ahead buffer** (`read_buf_cap = 512` sectors).
+- Supports three open modes:
+  - `umd_disc_open(iso_path, ...)` — open an `.iso` file by path
+  - `umd_disc_open_fd(fd, ...)` — open an `.iso` from a POSIX file descriptor (Android SAF)
+  - `umd_disc_open_dir(dir_path, ...)` — open an extracted `UMDPlayer/<catalog_id>/` directory directly (fastest playback I/O)
+- Includes `umd_extract_iso_fd(fd, dest_root, catalog_out, progress_cb, ...)`: validates that the ISO contains `/UMD_VIDEO/`, extracts `/UMD_DATA.BIN` and `/UMD_VIDEO/**` into `<dest_root>/<catalog_id>/`, and reports byte progress.
 
-## 2. Linux GUI Player (`tools/umdplayer/`)
-
-- **UI & Media**: SDL3 window/renderer/audio stream + FreeType2/Fontconfig (`font_util.c`) for UTF-8 and Japanese CJK text rendering (`Noto Sans CJK JP` fallback).
-- **Decoding**: FFmpeg `libavcodec` (`H.264`, `ATRAC3+`, `PNG`), `libswscale` (pixel conversion), and `libswresample` (stereo S16 48 kHz).
-- **Threading**: a background demux/decode thread feeds a bounded YUV frame ring buffer (`VF_QUEUE_CAP = 6`), an SDL audio stream (used as the master playback clock), and a subtitle overlay slot.
-- **Aspect ratio**: honors stream sample aspect ratio (`SAR 10:11` → 4:3, `SAR 40:33` → 16:9).
-
-## 3. Experimental Android Port (`android/`)
+## 2. Android App (`android/`)
 
 - **Zero AndroidX/Maven UI dependencies**: pure `android.app.Activity`, `SurfaceView`, `SeekBar`, `BitmapFactory`, `MediaCodec`, and `AudioTrack`.
-- **Orientation & Fullscreen**: both `MainActivity` and `PlayerActivity` are locked to `sensorLandscape` and use `UiUtil.hideSystemBars()` (API 30+ `WindowInsetsController`, legacy immersive sticky fallback on API 26–29) with short-edges cutout mode.
+- **Orientation & Fullscreen**: both `MainActivity` and `PlayerActivity` are locked to `sensorLandscape` and call `UiUtil.hideSystemBars()` (API 30+ `WindowInsetsController`, immersive sticky fallback on API 26–29) with short-edges cutout mode.
+- **Persistent Library**: extracted discs live in `<externalFilesDir>/UMDPlayer/<catalog_id>/` and are auto-discovered on startup.
+- **Main Screen (`MainActivity.java`)**: modern landscape hub with `PIC1.PNG` dimmed backdrop, disc card (`ICON0.PNG`, title, catalog ID, library switcher), and three primary buttons: **Import ISO**, **Play Movie** (disabled until a disc is loaded), and **Exit**. Tapping **Play Movie** opens a sleek in-app disc sheet/menu for playing the main feature, choosing episodes/playlists, picking audio/subtitle tracks, or previewing extracted RCO menu textures.
 - **Native JNI bridge (`umdplayer_jni.c`)**:
-  - Wraps `umd_disc_open_fd()` for zero-copy SAF streaming.
-  - Frames raw H.264 `0xE0` elementary streams into Annex-B access units on AUD (`00 00 00 01 09`) boundaries using an O(N) incremental scan cursor (`g_es_scan_pos`) and pending-PTS latch.
+  - Frames raw H.264 `0xE0` streams into Annex-B access units on AUD (`00 00 00 01 09`) boundaries with an **exact `(es_offset, pts_90k)` PES PTS queue** so B-frame and multi-pack access units preserve true presentation timestamps.
+  - Uses O(N) incremental AUD scanning (`g_es_scan_pos`) and zero-allocation `nextPacketDirect(ByteBuffer, long[])` transfers.
   - Decodes ATRAC3+ audio via the standalone minimal LGPL `libavcodec_atrac3p.so` directly to interleaved 16-bit stereo PCM.
-  - Transfers payloads to Java via `nextPacketDirect(ByteBuffer, long[])` using a direct native buffer to avoid per-packet heap allocations.
 - **4-Thread Playback Pipeline (`PlayerActivity.java`)**:
-  1. `UMDDemux`: fills bounded video and audio queues (`ArrayBlockingQueue<>(32)`), handles seeks and track switches, and dispatches PNG subtitle decoding to a single-thread executor.
-  2. `UMDAudio`: writes PCM to `AudioTrack` (~200 ms buffer) and exposes the hardware playback head as the master clock.
-  3. `UMDVideoIn`: feeds H.264 access units continuously into `MediaCodec`.
-  4. `UMDVideoOut`: paces decoded frames against the `AudioTrack` clock and cleanly drops frames more than 65 ms behind to stay in sync.
+  1. `UMDDemux`: fills bounded video/audio queues (`ArrayBlockingQueue<>(96)`), handles EP-map seeks and track switches, and offloads PNG subtitle decoding to a background executor.
+  2. `UMDAudio`: writes PCM to `AudioTrack` (~200 ms buffer) and drives the master playback clock via `getPlaybackHeadPosition()`.
+  3. `UMDVideoIn`: feeds H.264 access units continuously into hardware `MediaCodec` (configured with realtime `KEY_PRIORITY = 0` and `KEY_OPERATING_RATE = 60`).
+  4. `UMDVideoOut`: paces decoded frames against the hardware `AudioTrack` clock using timestamped `releaseOutputBuffer(outIdx, renderTimeNs)` when possible (or short non-stalling waits) and drops frames more than 65 ms behind to stay locked in sync.
