@@ -17,7 +17,7 @@ An experimental **PSP UMD Video** player for Android built using [psprecomp](htt
   - Landscape-only (`sensorLandscape`) with immersive sticky fullscreen hiding status and navigation bars.
   - Modern main screen featuring three primary buttons (**Import ISO**, **Play Movie**, **Exit**). **Play Movie** remains disabled until at least one UMD Video disc is imported.
   - Validates imported ISOs and rejects PSP game/invalid ISOs with `"Hey! That's not the correct ISO! Try again!"`.
-  - Extracts imported UMD Video contents into `UMDPlayer/<catalog_id>/` (app-scoped external storage) with a live progress indicator, and remembers extracted discs automatically across app restarts.
+  - Extracts imported UMD Video contents into `/sdcard/UMDPlayer/<catalog_id>/` (internal shared storage, requires All files access on Android 11+) with a live progress indicator, and remembers extracted discs automatically across app restarts.
   - Plays directly from the extracted local `STREAM/*.MPS` files for fast, smooth I/O.
   - Hardware-accelerated H.264 decoding via `MediaCodec` (`SurfaceView`) with realtime priority, accurate PES PTS tracking across B-frames and multi-pack access units, and a 4-thread pipeline (`UMDDemux`, `UMDAudio`, `UMDVideoIn`, `UMDVideoOut`) synced to the `AudioTrack` hardware clock.
   - Uses a minimal standalone LGPL `arm64-v8a` `libavcodec_atrac3p.so` (built by `android/scripts/build_ffmpeg_atrac3p.sh`) for ATRAC3+ audio and Android's `BitmapFactory` for PNG artwork and live subtitle overlays.

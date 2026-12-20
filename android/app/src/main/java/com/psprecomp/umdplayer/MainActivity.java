@@ -1,18 +1,24 @@
 package com.psprecomp.umdplayer;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -37,6 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
     private static final int REQ_OPEN_ISO = 1001;
+    private static final int REQ_STORAGE_PERM = 1002;
     private static final String PREFS_NAME = "umdplayer_prefs";
     private static final String KEY_LAST_DIR = "last_disc_dir";
     private static final String WRONG_ISO_MSG = "Hey! That's not the correct ISO! Try again!";
@@ -76,6 +83,8 @@ public class MainActivity extends Activity {
     private final AtomicBoolean extracting = new AtomicBoolean(false);
     private final AtomicBoolean cancelExtract = new AtomicBoolean(false);
 
+    private boolean permDialogShown = false;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -84,8 +93,72 @@ public class MainActivity extends Activity {
         setContentView(root);
         UiUtil.hideSystemBars(this);
 
-        scanLibraryAndAutoLoad();
+        if (hasStorageAccess()) {
+            scanLibraryAndAutoLoad();
+        }
         renderHomeScreen();
+        if (!hasStorageAccess()) {
+            promptStorageAccess();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!extracting.get() && !inDiscMenu && hasStorageAccess()) {
+            boolean wasLoaded = discLoaded;
+            int prevCount = library.size();
+            scanLibraryAndAutoLoad();
+            if (wasLoaded != discLoaded || prevCount != library.size()) {
+                renderHomeScreen();
+            }
+        }
+    }
+
+    private boolean hasStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager();
+        }
+        return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void promptStorageAccess() {
+        if (permDialogShown) return;
+        permDialogShown = true;
+        new AlertDialog.Builder(this)
+                .setTitle("Storage Access Needed")
+                .setMessage("UMDPlayer stores and reads extracted discs directly in /sdcard/UMDPlayer/. Please grant \"All files access\" to continue.")
+                .setCancelable(true)
+                .setPositiveButton("Allow", (d, w) -> openStoragePermissionSettings())
+                .setNegativeButton("Not Now", null)
+                .show();
+    }
+
+    private void openStoragePermissionSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                Intent it = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(it);
+            } catch (Exception e) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            }
+        } else {
+            requestPermissions(new String[]{
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+            }, REQ_STORAGE_PERM);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_STORAGE_PERM && hasStorageAccess()) {
+            scanLibraryAndAutoLoad();
+            renderHomeScreen();
+        }
     }
 
     @Override
@@ -139,11 +212,11 @@ public class MainActivity extends Activity {
     }
 
     private File getUmdRootDir() {
-        File base = getExternalFilesDir(null);
-        if (base == null) base = getFilesDir();
-        File umd = new File(base, "UMDPlayer");
-        if (!umd.exists()) //noinspection ResultOfMethodCallIgnored
+        File umd = new File(Environment.getExternalStorageDirectory(), "UMDPlayer");
+        if (hasStorageAccess() && !umd.exists()) {
+            //noinspection ResultOfMethodCallIgnored
             umd.mkdirs();
+        }
         return umd;
     }
 
@@ -198,6 +271,11 @@ public class MainActivity extends Activity {
 
     private void pickIso() {
         if (extracting.get()) return;
+        if (!hasStorageAccess()) {
+            permDialogShown = false;
+            promptStorageAccess();
+            return;
+        }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -316,7 +394,7 @@ public class MainActivity extends Activity {
                 scanLibraryAndAutoLoad();
                 if (outDir[0] != null) loadExtractedDisc(outDir[0]);
                 inDiscMenu = false;
-                Toast.makeText(this, "Imported to UMDPlayer/" + UmdNative.getDiscId(),
+                Toast.makeText(this, "Imported to /sdcard/UMDPlayer/" + UmdNative.getDiscId(),
                         Toast.LENGTH_SHORT).show();
                 renderHomeScreen();
             });
@@ -493,7 +571,7 @@ public class MainActivity extends Activity {
             previewCard.addView(meta, mlp);
 
             TextView savedHint = new TextView(this);
-            savedHint.setText("Saved in UMDPlayer/" + UmdNative.getDiscId());
+            savedHint.setText("Saved in /sdcard/UMDPlayer/" + UmdNative.getDiscId());
             savedHint.setTextColor(COL_ACCENT);
             savedHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
@@ -520,7 +598,7 @@ public class MainActivity extends Activity {
             previewCard.addView(emptyTitle, etlp);
 
             TextView emptySub = new TextView(this);
-            emptySub.setText("Tap \"Import ISO\" to extract a UMD Video disc into UMDPlayer/. It will be remembered automatically.");
+            emptySub.setText("Tap \"Import ISO\" to extract a UMD Video disc into /sdcard/UMDPlayer/. It will be remembered automatically.");
             emptySub.setTextColor(COL_MUTED);
             emptySub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             emptySub.setGravity(Gravity.CENTER);

@@ -31,7 +31,7 @@ UMDPlayer keeps all UMD Video container parsing, extraction, and MPEG-PS demuxin
 
 - **Zero AndroidX/Maven UI dependencies**: pure `android.app.Activity`, `SurfaceView`, `SeekBar`, `BitmapFactory`, `MediaCodec`, and `AudioTrack`.
 - **Orientation & Fullscreen**: both `MainActivity` and `PlayerActivity` are locked to `sensorLandscape` and call `UiUtil.hideSystemBars()` (API 30+ `WindowInsetsController`, immersive sticky fallback on API 26–29) with short-edges cutout mode.
-- **Persistent Library**: extracted discs live in `<externalFilesDir>/UMDPlayer/<catalog_id>/` and are auto-discovered on startup.
+- **Persistent Library**: extracted discs live in `/sdcard/UMDPlayer/<catalog_id>/` (via `MANAGE_EXTERNAL_STORAGE` on Android 11+) and are auto-discovered on startup.
 - **Main Screen (`MainActivity.java`)**: modern landscape hub with `PIC1.PNG` dimmed backdrop, disc card (`ICON0.PNG`, title, catalog ID, library switcher), and three primary buttons: **Import ISO**, **Play Movie** (disabled until a disc is loaded), and **Exit**. Tapping **Play Movie** opens a sleek in-app disc sheet/menu for playing the main feature, choosing episodes/playlists, picking audio/subtitle tracks, or previewing extracted RCO menu textures.
 - **Native JNI bridge (`umdplayer_jni.c`)**:
   - Frames raw H.264 `0xE0` streams into Annex-B access units on AUD (`00 00 00 01 09`) boundaries with an **exact `(es_offset, pts_90k)` PES PTS queue** so B-frame and multi-pack access units preserve true presentation timestamps.
