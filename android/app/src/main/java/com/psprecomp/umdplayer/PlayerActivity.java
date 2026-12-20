@@ -1,0 +1,797 @@
+package com.psprecomp.umdplayer;
+
+import android.app.Activity;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.TextView;
+
+import java.nio.ByteBuffer;
+import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
+    private static final String TAG = "UMDPlayer";
+
+    private static final class Packet {
+        final byte[] data;
+        final int    len;
+        final long   ptsUs;
+        final long   extra; // video: isKey; audio: sampleRate; sub: durUs
+        Packet(byte[] data, int len, long ptsUs, long extra) {
+            this.data = data;
+            this.len = len;
+            this.ptsUs = ptsUs;
+            this.extra = extra;
+        }
+    }
+
+    private int clipIdx;
+    private double startSec;
+    private double durationSec;
+    private int audioSubId;
+    private int subSubId;
+    private String label;
+
+    private String[] audioTracks = new String[0];
+    private String[] subTracks = new String[0];
+
+    private SurfaceView surfaceView;
+    private ImageView subView;
+    private LinearLayout osdTop, osdBottom;
+    private TextView timeTv, titleTv;
+    private Button pauseBtn, audioBtn, subBtn;
+    private SeekBar seekBar;
+
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private ExecutorService subExecutor;
+
+    // Multi-threaded pipeline:
+    //   demuxThread -> videoQueue -> videoInThread -> MediaCodec -> videoOutThread -> Surface
+    //               -> audioQueue -> audioThread   -> AudioTrack (master clock!)
+    private final ArrayBlockingQueue<Packet> videoQueue = new ArrayBlockingQueue<>(32);
+    private final ArrayBlockingQueue<Packet> audioQueue = new ArrayBlockingQueue<>(32);
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean paused = new AtomicBoolean(false);
+    private volatile boolean seekPending = false;
+    private volatile double seekTargetSec = 0.0;
+    private volatile boolean trackChangePending = false;
+    private volatile int seekEpoch = 0;
+
+    // Shared master audio clock (written by audioThread, read by videoOutThread)
+    private volatile AudioTrack sharedAudioTrack = null;
+    private volatile int sharedAudioSr = 48000;
+    private volatile long audioAnchorUs = -1;
+    private volatile long audioBaseHeadFrames = 0;
+    private final AtomicLong audioSamplesWritten = new AtomicLong(0);
+
+    private volatile double currentPtsSec = 0.0;
+    private volatile long subEndUs = 0;
+    private volatile MediaCodec activeCodec = null;
+    private final Object codecLock = new Object();
+
+    private Thread demuxThread, audioThread, videoInThread, videoOutThread;
+    private boolean userDragging = false;
+    private boolean osdVisible = false;
+    private long lastActivityMs = 0;
+
+    private int dp(float v) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
+                getResources().getDisplayMetrics());
+    }
+
+    private GradientDrawable roundBg(int fill, float radiusDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(fill);
+        gd.setCornerRadius(dp(radiusDp));
+        return gd;
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        clipIdx    = getIntent().getIntExtra("clipIdx", 0);
+        startSec   = getIntent().getDoubleExtra("startSec", 0.0);
+        audioSubId = getIntent().getIntExtra("audioSubId", 0);
+        subSubId   = getIntent().getIntExtra("subSubId", -1);
+        label      = getIntent().getStringExtra("label");
+        if (label == null) label = "UMD Video";
+
+        durationSec = UmdNative.getClipDurationSec(clipIdx);
+        audioTracks = UmdNative.getClipAudioTracks(clipIdx);
+        subTracks   = UmdNative.getClipSubTracks(clipIdx);
+        currentPtsSec = startSec;
+        subExecutor = Executors.newSingleThreadExecutor();
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        surfaceView = new SurfaceView(this);
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
+        root.addView(surfaceView, slp);
+        surfaceView.getHolder().addCallback(this);
+
+        subView = new ImageView(this);
+        subView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        FrameLayout.LayoutParams subLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(72), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        subLp.bottomMargin = dp(24);
+        root.addView(subView, subLp);
+
+        // Top OSD
+        osdTop = new LinearLayout(this);
+        osdTop.setOrientation(LinearLayout.HORIZONTAL);
+        osdTop.setGravity(Gravity.CENTER_VERTICAL);
+        osdTop.setBackgroundColor(Color.parseColor("#B8080A10"));
+        osdTop.setPadding(dp(14), dp(8), dp(14), dp(8));
+
+        Button backBtn = new Button(this);
+        backBtn.setText("← Menu");
+        backBtn.setAllCaps(false);
+        backBtn.setTextColor(Color.WHITE);
+        backBtn.setBackground(roundBg(Color.parseColor("#33FFFFFF"), 8));
+        backBtn.setOnClickListener(v -> finish());
+        osdTop.addView(backBtn);
+
+        titleTv = new TextView(this);
+        titleTv.setText("  " + label);
+        titleTv.setTextColor(Color.WHITE);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        osdTop.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        audioBtn = new Button(this);
+        audioBtn.setAllCaps(false);
+        audioBtn.setTextColor(Color.WHITE);
+        audioBtn.setBackground(roundBg(Color.parseColor("#33FFFFFF"), 8));
+        audioBtn.setOnClickListener(v -> cycleAudio());
+        osdTop.addView(audioBtn);
+
+        View sp = new View(this);
+        osdTop.addView(sp, new LinearLayout.LayoutParams(dp(8), 1));
+
+        subBtn = new Button(this);
+        subBtn.setAllCaps(false);
+        subBtn.setTextColor(Color.WHITE);
+        subBtn.setBackground(roundBg(Color.parseColor("#33FFFFFF"), 8));
+        subBtn.setOnClickListener(v -> cycleSub());
+        osdTop.addView(subBtn);
+        updateTrackButtons();
+
+        root.addView(osdTop, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+
+        // Bottom OSD
+        osdBottom = new LinearLayout(this);
+        osdBottom.setOrientation(LinearLayout.VERTICAL);
+        osdBottom.setBackgroundColor(Color.parseColor("#C8080A10"));
+        osdBottom.setPadding(dp(16), dp(8), dp(16), dp(10));
+
+        seekBar = new SeekBar(this);
+        seekBar.setMax(1000);
+        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                if (fromUser && durationSec > 0) {
+                    timeTv.setText(fmtTime(durationSec * p / 1000.0) + " / " + fmtTime(durationSec));
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { userDragging = true; bumpOsd(); }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                userDragging = false;
+                if (durationSec > 0) {
+                    seekTargetSec = durationSec * sb.getProgress() / 1000.0;
+                    seekPending = true;
+                }
+                bumpOsd();
+            }
+        });
+        osdBottom.addView(seekBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout ctrlRow = new LinearLayout(this);
+        ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
+        ctrlRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        pauseBtn = new Button(this);
+        pauseBtn.setText("❚❚ Pause");
+        pauseBtn.setAllCaps(false);
+        pauseBtn.setTextColor(Color.WHITE);
+        pauseBtn.setBackground(roundBg(Color.parseColor("#3898FF"), 8));
+        pauseBtn.setOnClickListener(v -> {
+            paused.set(!paused.get());
+            pauseBtn.setText(paused.get() ? "▶ Play" : "❚❚ Pause");
+            AudioTrack at = sharedAudioTrack;
+            if (at != null) {
+                try {
+                    if (paused.get()) at.pause();
+                    else at.play();
+                } catch (IllegalStateException ignored) {}
+            }
+            bumpOsd();
+        });
+        ctrlRow.addView(pauseBtn);
+
+        Button back10 = new Button(this);
+        back10.setText("-10s");
+        back10.setAllCaps(false);
+        back10.setTextColor(Color.WHITE);
+        back10.setBackgroundColor(Color.TRANSPARENT);
+        back10.setOnClickListener(v -> {
+            seekTargetSec = Math.max(0, currentPtsSec - 10);
+            seekPending = true;
+            bumpOsd();
+        });
+        ctrlRow.addView(back10);
+
+        Button fwd10 = new Button(this);
+        fwd10.setText("+10s");
+        fwd10.setAllCaps(false);
+        fwd10.setTextColor(Color.WHITE);
+        fwd10.setBackgroundColor(Color.TRANSPARENT);
+        fwd10.setOnClickListener(v -> {
+            seekTargetSec = Math.min(durationSec, currentPtsSec + 10);
+            seekPending = true;
+            bumpOsd();
+        });
+        ctrlRow.addView(fwd10);
+
+        timeTv = new TextView(this);
+        timeTv.setTextColor(Color.WHITE);
+        timeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        timeTv.setGravity(Gravity.END);
+        ctrlRow.addView(timeTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        osdBottom.addView(ctrlRow);
+        root.addView(osdBottom, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+
+        root.setOnClickListener(v -> {
+            osdVisible = !osdVisible;
+            applyOsdVisibility();
+            if (osdVisible) lastActivityMs = System.currentTimeMillis();
+            UiUtil.hideSystemBars(this);
+        });
+
+        setContentView(root);
+        UiUtil.hideSystemBars(this);
+        applyOsdVisibility();
+        uiHandler.post(uiTick);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) UiUtil.hideSystemBars(this);
+    }
+
+    private final Runnable uiTick = new Runnable() {
+        @Override public void run() {
+            if (!userDragging && durationSec > 0.1) {
+                int p = (int) Math.max(0, Math.min(1000, (currentPtsSec / durationSec) * 1000.0));
+                seekBar.setProgress(p);
+                timeTv.setText(fmtTime(currentPtsSec) + " / " + fmtTime(durationSec));
+            }
+            if (osdVisible && !paused.get() && !userDragging &&
+                    System.currentTimeMillis() - lastActivityMs > 3000) {
+                osdVisible = false;
+                applyOsdVisibility();
+            }
+            long curUs = (long) (currentPtsSec * 1000000.0);
+            if (subEndUs > 0 && curUs > subEndUs) {
+                subView.setImageBitmap(null);
+                subEndUs = 0;
+            }
+            if (!isFinishing()) uiHandler.postDelayed(this, 120);
+        }
+    };
+
+    private void bumpOsd() {
+        osdVisible = true;
+        lastActivityMs = System.currentTimeMillis();
+        applyOsdVisibility();
+    }
+
+    private void applyOsdVisibility() {
+        int vis = osdVisible ? View.VISIBLE : View.GONE;
+        osdTop.setVisibility(vis);
+        osdBottom.setVisibility(vis);
+    }
+
+    private int subIdOf(String entry) {
+        int colon = entry.indexOf(':');
+        if (colon < 0) return -1;
+        try { return Integer.parseInt(entry.substring(0, colon)); } catch (Exception e) { return -1; }
+    }
+
+    private String langOf(String entry) {
+        int colon = entry.indexOf(':');
+        return (colon >= 0) ? entry.substring(colon + 1) : entry;
+    }
+
+    private void updateTrackButtons() {
+        String aLbl = "Audio: —";
+        for (String t : audioTracks) if (subIdOf(t) == audioSubId) aLbl = "Audio: " + langOf(t);
+        String sLbl = "Sub: Off";
+        for (String t : subTracks) if (subIdOf(t) == subSubId) sLbl = "Sub: " + langOf(t);
+        audioBtn.setText(aLbl);
+        subBtn.setText(sLbl);
+    }
+
+    private void cycleAudio() {
+        if (audioTracks.length <= 1) return;
+        int cur = 0;
+        for (int i = 0; i < audioTracks.length; i++) if (subIdOf(audioTracks[i]) == audioSubId) cur = i;
+        audioSubId = subIdOf(audioTracks[(cur + 1) % audioTracks.length]);
+        trackChangePending = true;
+        updateTrackButtons();
+        bumpOsd();
+    }
+
+    private void cycleSub() {
+        if (subTracks.length == 0) return;
+        if (subSubId < 0) {
+            subSubId = subIdOf(subTracks[0]);
+        } else {
+            int cur = -1;
+            for (int i = 0; i < subTracks.length; i++) if (subIdOf(subTracks[i]) == subSubId) cur = i;
+            if (cur + 1 < subTracks.length) subSubId = subIdOf(subTracks[cur + 1]);
+            else subSubId = -1;
+        }
+        subView.setImageBitmap(null);
+        subEndUs = 0;
+        trackChangePending = true;
+        updateTrackButtons();
+        bumpOsd();
+    }
+
+    private String fmtTime(double sec) {
+        if (sec < 0) sec = 0;
+        int t = (int) sec;
+        int h = t / 3600, m = (t % 3600) / 60, s = t % 60;
+        if (h > 0) return String.format(Locale.US, "%d:%02d:%02d", h, m, s);
+        return String.format(Locale.US, "%02d:%02d", m, s);
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        startPipeline(holder.getSurface());
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        stopPipeline();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        paused.set(true);
+        AudioTrack at = sharedAudioTrack;
+        if (at != null) {
+            try { at.pause(); } catch (IllegalStateException ignored) {}
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        uiHandler.removeCallbacks(uiTick);
+        stopPipeline();
+        if (subExecutor != null) subExecutor.shutdownNow();
+    }
+
+    private void adjustAspect(int videoW, int videoH) {
+        if (videoW <= 0 || videoH <= 0) return;
+        float dar = (videoW == 720 && videoH == 480) ? (4.0f / 3.0f) : ((float) videoW / videoH);
+        View parent = (View) surfaceView.getParent();
+        if (parent == null || parent.getWidth() <= 0 || parent.getHeight() <= 0) return;
+        float pw = parent.getWidth(), ph = parent.getHeight();
+        int tw, th;
+        if (pw / ph > dar) { th = (int) ph; tw = (int) (ph * dar); }
+        else { tw = (int) pw; th = (int) (pw / dar); }
+        surfaceView.setLayoutParams(new FrameLayout.LayoutParams(tw, th, Gravity.CENTER));
+    }
+
+    private void startPipeline(Surface surface) {
+        stopPipeline();
+        if (!UmdNative.openStream(clipIdx, audioSubId, subSubId, startSec)) {
+            Log.e(TAG, "openStream failed");
+            return;
+        }
+
+        try {
+            MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 720, 480);
+            MediaCodec codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            codec.configure(fmt, surface, null, 0);
+            codec.start();
+            synchronized (codecLock) {
+                activeCodec = codec;
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "MediaCodec init failed", t);
+            UmdNative.closeStream();
+            return;
+        }
+
+        videoQueue.clear();
+        audioQueue.clear();
+        audioAnchorUs = -1;
+        audioBaseHeadFrames = 0;
+        audioSamplesWritten.set(0);
+        running.set(true);
+        paused.set(false);
+
+        demuxThread    = new Thread(this::demuxLoop,    "UMDDemux");
+        audioThread    = new Thread(this::audioLoop,    "UMDAudio");
+        videoInThread  = new Thread(this::videoInLoop,  "UMDVideoIn");
+        videoOutThread = new Thread(this::videoOutLoop, "UMDVideoOut");
+
+        demuxThread.setPriority(Thread.NORM_PRIORITY + 1);
+        audioThread.setPriority(Thread.MAX_PRIORITY - 1);
+        videoOutThread.setPriority(Thread.NORM_PRIORITY + 2);
+
+        demuxThread.start();
+        audioThread.start();
+        videoInThread.start();
+        videoOutThread.start();
+    }
+
+    private void stopPipeline() {
+        running.set(false);
+        videoQueue.clear();
+        audioQueue.clear();
+
+        Thread[] ts = { demuxThread, videoInThread, videoOutThread, audioThread };
+        for (Thread t : ts) {
+            if (t != null) t.interrupt();
+        }
+        for (Thread t : ts) {
+            if (t != null) {
+                try { t.join(800); } catch (InterruptedException ignored) {}
+            }
+        }
+        demuxThread = videoInThread = videoOutThread = audioThread = null;
+
+        synchronized (codecLock) {
+            if (activeCodec != null) {
+                try { activeCodec.stop(); activeCodec.release(); } catch (Throwable ignored) {}
+                activeCodec = null;
+            }
+        }
+        if (sharedAudioTrack != null) {
+            try { sharedAudioTrack.stop(); sharedAudioTrack.release(); } catch (Throwable ignored) {}
+            sharedAudioTrack = null;
+        }
+        UmdNative.closeStream();
+    }
+
+    /** Master clock in microseconds using hardware AudioTrack playback head when active. */
+    private long getMasterClockUs() {
+        AudioTrack at = sharedAudioTrack;
+        long anchor = audioAnchorUs;
+        if (at != null && anchor >= 0) {
+            long head = at.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+            long playedFrames = head - audioBaseHeadFrames;
+            if (playedFrames < 0) playedFrames = 0;
+            return anchor + (playedFrames * 1_000_000L) / sharedAudioSr;
+        }
+        return -1;
+    }
+
+    private void demuxLoop() {
+        ByteBuffer directBuf = ByteBuffer.allocateDirect(512 * 1024);
+        long[] meta = new long[5];
+
+        while (running.get()) {
+            try {
+                if (seekPending) {
+                    seekPending = false;
+                    double target = seekTargetSec;
+                    double landed = UmdNative.seekStream(target);
+                    seekEpoch++;
+                    videoQueue.clear();
+                    audioQueue.clear();
+                    synchronized (codecLock) {
+                        if (activeCodec != null) {
+                            try { activeCodec.flush(); } catch (IllegalStateException ignored) {}
+                        }
+                    }
+                    AudioTrack at = sharedAudioTrack;
+                    if (at != null) {
+                        try {
+                            at.pause();
+                            at.flush();
+                            if (!paused.get()) at.play();
+                        } catch (IllegalStateException ignored) {}
+                    }
+                    audioAnchorUs = -1;
+                    audioSamplesWritten.set(0);
+                    currentPtsSec = landed;
+                    uiHandler.post(() -> { subView.setImageBitmap(null); subEndUs = 0; });
+                    continue;
+                }
+
+                if (trackChangePending) {
+                    trackChangePending = false;
+                    UmdNative.setTracks(audioSubId, subSubId);
+                    audioQueue.clear();
+                    AudioTrack at = sharedAudioTrack;
+                    if (at != null) {
+                        try {
+                            at.pause();
+                            at.flush();
+                            if (!paused.get()) at.play();
+                        } catch (IllegalStateException ignored) {}
+                    }
+                    audioAnchorUs = -1;
+                    audioSamplesWritten.set(0);
+                    continue;
+                }
+
+                // Backpressure only when BOTH queues are comfortable, or sleep lightly
+                if (videoQueue.remainingCapacity() == 0 && audioQueue.remainingCapacity() == 0) {
+                    Thread.sleep(8);
+                    continue;
+                }
+
+                int n = UmdNative.nextPacketDirect(directBuf, meta);
+                if (n < 0) {
+                    // Direct buffer too small for a huge IDR AU: grow once and retry
+                    int need = -n + 65536;
+                    directBuf = ByteBuffer.allocateDirect(Math.max(need, directBuf.capacity() * 2));
+                    continue;
+                }
+                int type = (int) meta[0];
+                if (type == 0) {
+                    Thread.sleep(30);
+                    continue;
+                }
+                if (n == 0) continue;
+
+                byte[] copy = new byte[n];
+                directBuf.position(0);
+                directBuf.get(copy, 0, n);
+
+                if (type == 1) {
+                    Packet p = new Packet(copy, n, meta[1], meta[2]);
+                    while (running.get() && !seekPending && !trackChangePending) {
+                        if (videoQueue.offer(p, 15, TimeUnit.MILLISECONDS)) break;
+                    }
+                } else if (type == 2) {
+                    Packet p = new Packet(copy, n, meta[1], meta[3]);
+                    while (running.get() && !seekPending && !trackChangePending) {
+                        if (audioQueue.offer(p, 15, TimeUnit.MILLISECONDS)) break;
+                    }
+                } else if (type == 3) {
+                    final long sEnd = meta[1] + meta[2];
+                    final byte[] png = copy;
+                    subExecutor.execute(() -> {
+                        Bitmap bm = BitmapFactory.decodeByteArray(png, 0, png.length);
+                        if (bm != null) {
+                            uiHandler.post(() -> {
+                                subView.setImageBitmap(bm);
+                                subEndUs = sEnd;
+                            });
+                        }
+                    });
+                }
+            } catch (InterruptedException ie) {
+                if (!running.get()) break;
+            } catch (Throwable t) {
+                Log.e(TAG, "demux error", t);
+            }
+        }
+    }
+
+    private void audioLoop() {
+        while (running.get()) {
+            try {
+                if (paused.get()) {
+                    Thread.sleep(15);
+                    continue;
+                }
+                Packet p = audioQueue.poll(20, TimeUnit.MILLISECONDS);
+                if (p == null) continue;
+
+                int sr = (p.extra > 0) ? (int) p.extra : 48000;
+                AudioTrack at = sharedAudioTrack;
+                if (at == null || sharedAudioSr != sr) {
+                    if (at != null) {
+                        try { at.stop(); at.release(); } catch (Throwable ignored) {}
+                    }
+                    sharedAudioSr = sr;
+                    int minBuf = AudioTrack.getMinBufferSize(sr,
+                            AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                    int bufSize = Math.max(minBuf * 3, (sr / 5) * 4); // ~200 ms buffer
+                    at = new AudioTrack.Builder()
+                            .setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setSampleRate(sr)
+                                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                            .setBufferSizeInBytes(bufSize)
+                            .setTransferMode(AudioTrack.MODE_STREAM)
+                            .build();
+                    at.play();
+                    sharedAudioTrack = at;
+                    audioAnchorUs = -1;
+                }
+
+                if (audioAnchorUs < 0) {
+                    audioBaseHeadFrames = at.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+                    audioAnchorUs = p.ptsUs;
+                }
+
+                int written = 0;
+                while (written < p.len && running.get() && !paused.get() && !seekPending) {
+                    int w = at.write(p.data, written, p.len - written, AudioTrack.WRITE_BLOCKING);
+                    if (w <= 0) break;
+                    written += w;
+                }
+                audioSamplesWritten.addAndGet(written / 4);
+            } catch (InterruptedException ie) {
+                if (!running.get()) break;
+            } catch (Throwable t) {
+                Log.e(TAG, "audio error", t);
+            }
+        }
+    }
+
+    private void videoInLoop() {
+        while (running.get()) {
+            try {
+                if (paused.get()) {
+                    Thread.sleep(15);
+                    continue;
+                }
+                Packet p = videoQueue.poll(15, TimeUnit.MILLISECONDS);
+                if (p == null) continue;
+
+                MediaCodec codec;
+                synchronized (codecLock) { codec = activeCodec; }
+                if (codec == null) continue;
+
+                int inIdx = -1;
+                while (running.get() && !seekPending && inIdx < 0) {
+                    try {
+                        inIdx = codec.dequeueInputBuffer(10000);
+                    } catch (IllegalStateException ise) {
+                        break;
+                    }
+                }
+                if (inIdx < 0 || seekPending) continue;
+
+                ByteBuffer ib = codec.getInputBuffer(inIdx);
+                if (ib == null) continue;
+                ib.clear();
+                int toCopy = Math.min(p.len, ib.remaining());
+                ib.put(p.data, 0, toCopy);
+                int flags = (p.extra != 0) ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                try {
+                    codec.queueInputBuffer(inIdx, 0, toCopy, p.ptsUs, flags);
+                } catch (IllegalStateException ignored) {}
+            } catch (InterruptedException ie) {
+                if (!running.get()) break;
+            } catch (Throwable t) {
+                Log.e(TAG, "videoIn error", t);
+            }
+        }
+    }
+
+    private void videoOutLoop() {
+        MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+        long wallStartNs = 0;
+        long ptsBaseUs = -1;
+        int lastEpoch = seekEpoch;
+
+        while (running.get()) {
+            try {
+                if (paused.get()) {
+                    wallStartNs = 0;
+                    Thread.sleep(15);
+                    continue;
+                }
+                if (lastEpoch != seekEpoch) {
+                    lastEpoch = seekEpoch;
+                    wallStartNs = 0;
+                    ptsBaseUs = -1;
+                }
+
+                MediaCodec codec;
+                synchronized (codecLock) { codec = activeCodec; }
+                if (codec == null) { Thread.sleep(10); continue; }
+
+                int outIdx;
+                try {
+                    outIdx = codec.dequeueOutputBuffer(bi, 10000);
+                } catch (IllegalStateException ise) {
+                    Thread.sleep(10);
+                    continue;
+                }
+
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat of = codec.getOutputFormat();
+                    int w = of.getInteger(MediaFormat.KEY_WIDTH);
+                    int h = of.getInteger(MediaFormat.KEY_HEIGHT);
+                    uiHandler.post(() -> adjustAspect(w, h));
+                    continue;
+                }
+                if (outIdx < 0) continue;
+
+                long ptsUs = bi.presentationTimeUs;
+                long masterUs = getMasterClockUs();
+                long diffUs;
+                if (masterUs >= 0) {
+                    diffUs = ptsUs - masterUs;
+                    if (Math.abs(diffUs) > 1_500_000L) {
+                        // Major discontinuity: resync fallback
+                        diffUs = 0;
+                    }
+                } else {
+                    if (ptsBaseUs < 0 || wallStartNs == 0) {
+                        ptsBaseUs = ptsUs;
+                        wallStartNs = System.nanoTime();
+                    }
+                    long targetNs = wallStartNs + (ptsUs - ptsBaseUs) * 1000L;
+                    diffUs = (targetNs - System.nanoTime()) / 1000L;
+                }
+
+                boolean render = true;
+                if (diffUs < -65_000L) {
+                    // Too late (>65ms behind audio): drop cleanly to catch up
+                    render = false;
+                } else if (diffUs > 3_000L && diffUs < 200_000L) {
+                    long waitMs = diffUs / 1000L;
+                    int waitNs = (int) ((diffUs % 1000L) * 1000L);
+                    Thread.sleep(waitMs, waitNs);
+                }
+
+                currentPtsSec = ptsUs / 1_000_000.0;
+                try {
+                    codec.releaseOutputBuffer(outIdx, render);
+                } catch (IllegalStateException ignored) {}
+            } catch (InterruptedException ie) {
+                if (!running.get()) break;
+            } catch (Throwable t) {
+                Log.e(TAG, "videoOut error", t);
+            }
+        }
+    }
+}

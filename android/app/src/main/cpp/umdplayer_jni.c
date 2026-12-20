@@ -1,0 +1,713 @@
+/* JNI bridge for experimental Android UMDPlayer.
+ *
+ * Uses psprecomp's zero-dep C11 UMD Video parser/demuxer (src/umd_video.c)
+ * + minimal LGPL libavcodec_atrac3p.so for ATRAC3+ -> S16 PCM decoding.
+ * H.264 video decoding and PNG rendering are handled natively on Android via
+ * hardware MediaCodec and BitmapFactory.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#define _FILE_OFFSET_BITS 64
+
+#include "psprecomp/umd_video.h"
+
+#include <libavcodec/avcodec.h>
+#include <libavcodec/packet.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/frame.h>
+
+#include <android/log.h>
+#include <jni.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TAG "UMDPlayerJNI"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static umd_disc  g_disc;
+static int       g_disc_loaded = 0;
+
+/* Active demux + H.264 access-unit accumulator + ATRAC3+ decoder */
+static umd_demux g_dm;
+static int       g_dm_open = 0;
+static int       g_active_clip = -1;
+static double    g_base_pts_sec = 1.0;
+
+static uint8_t  *g_es_buf = NULL;
+static size_t    g_es_len = 0;
+static size_t    g_es_cap = 0;
+static int64_t   g_es_pts_90k = -1;
+static int64_t   g_es_next_pts_90k = -1;
+static size_t    g_es_scan_pos = 0;
+
+static const AVCodec  *g_a_codec = NULL;
+static AVCodecContext *g_a_ctx   = NULL;
+static AVPacket       *g_a_pkt   = NULL;
+static AVFrame        *g_a_fr    = NULL;
+static int             g_a_sr = 0, g_a_ch = 0, g_a_fsz = 0;
+
+/* Reusable output payload buffer returned to Java */
+static uint8_t  *g_out_buf = NULL;
+static size_t    g_out_cap = 0;
+
+static int ensure_buf(uint8_t **buf, size_t *cap, size_t need) {
+    if (need <= *cap) return 0;
+    size_t nc = *cap ? *cap : 65536;
+    while (nc < need) nc *= 2;
+    uint8_t *nb = (uint8_t *)realloc(*buf, nc);
+    if (!nb) return -1;
+    *buf = nb;
+    *cap = nc;
+    return 0;
+}
+
+static void close_demux_locked(void) {
+    if (g_dm_open) {
+        umd_demux_close(&g_dm);
+        g_dm_open = 0;
+    }
+    g_active_clip = -1;
+    g_es_len = 0;
+    g_es_pts_90k = -1;
+    g_es_next_pts_90k = -1;
+    g_es_scan_pos = 0;
+    if (g_a_ctx) { avcodec_free_context(&g_a_ctx); g_a_ctx = NULL; }
+    g_a_sr = g_a_ch = g_a_fsz = 0;
+}
+
+static void close_disc_locked(void) {
+    close_demux_locked();
+    if (g_disc_loaded) {
+        umd_disc_close(&g_disc);
+        g_disc_loaded = 0;
+    }
+}
+
+/* Find next H.264 AUD start code (00 00 01 09 or 00 00 00 01 09) starting from `start`.
+ * Returns byte offset of the start code (preferring 4-byte 00 00 00 01), or -1 if none. */
+static ssize_t find_aud(const uint8_t *b, size_t len, size_t start) {
+    for (size_t i = start; i + 4 <= len; i++) {
+        if (b[i] != 0) continue;
+        if (b[i + 1] == 0 && b[i + 2] == 1 && (b[i + 3] & 0x1F) == 9) {
+            if (i > 0 && b[i - 1] == 0) return (ssize_t)(i - 1);
+            return (ssize_t)i;
+        }
+    }
+    return -1;
+}
+
+static int au_is_keyframe(const uint8_t *b, size_t len) {
+    for (size_t i = 0; i + 4 <= len; i++) {
+        if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1) {
+            uint8_t t = b[i + 3] & 0x1F;
+            if (t == 5 || t == 7) return 1; /* IDR or SPS */
+        }
+    }
+    return 0;
+}
+
+static int16_t flt_to_s16(float x) {
+    if (x > 1.0f) x = 1.0f;
+    else if (x < -1.0f) x = -1.0f;
+    return (int16_t)(x * 32767.0f);
+}
+
+/* ---- JNI: Disc management ------------------------------------------------ */
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_openDiscFd(JNIEnv *env, jclass clazz, jint fd, jstring displayName) {
+    (void)clazz;
+    const char *name = displayName ? (*env)->GetStringUTFChars(env, displayName, NULL) : "UMD.iso";
+    char err[256] = { 0 };
+
+    pthread_mutex_lock(&g_mu);
+    close_disc_locked();
+    int rc = umd_disc_open_fd((int)fd, name, &g_disc, err, sizeof(err));
+    if (rc == 0) {
+        g_disc_loaded = 1;
+        LOGI("Opened UMD Video: id=%s title=%s clips=%d playlists=%d rco=%d",
+             g_disc.meta.disc_id, g_disc.meta.title,
+             g_disc.n_clips, g_disc.n_playlists, g_disc.n_rco_images);
+    } else {
+        LOGE("openDiscFd failed: %s", err);
+    }
+    pthread_mutex_unlock(&g_mu);
+
+    if (displayName) (*env)->ReleaseStringUTFChars(env, displayName, name);
+    if (rc == 0) return NULL;
+    return (*env)->NewStringUTF(env, err[0] ? err : "Failed to open UMD Video ISO.");
+}
+
+JNIEXPORT void JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_closeDisc(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    close_disc_locked();
+    pthread_mutex_unlock(&g_mu);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getTitle(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    const char *t = g_disc_loaded ? (g_disc.meta.title[0] ? g_disc.meta.title : g_disc.meta.disc_id) : "";
+    jstring r = (*env)->NewStringUTF(env, t);
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getDiscId(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    jstring r = (*env)->NewStringUTF(env, g_disc_loaded ? g_disc.meta.disc_id : "");
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getSystemVer(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    jstring r = (*env)->NewStringUTF(env, g_disc_loaded ? g_disc.meta.system_ver : "");
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getRcoName(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    jstring r = (*env)->NewStringUTF(env, g_disc_loaded ? g_disc.rco_name : "");
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getIcon0Png(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    jbyteArray arr = NULL;
+    if (g_disc_loaded && g_disc.icon0_png && g_disc.icon0_size > 0) {
+        arr = (*env)->NewByteArray(env, (jsize)g_disc.icon0_size);
+        if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)g_disc.icon0_size, (const jbyte *)g_disc.icon0_png);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return arr;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getPic1Png(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    jbyteArray arr = NULL;
+    if (g_disc_loaded && g_disc.pic1_png && g_disc.pic1_size > 0) {
+        arr = (*env)->NewByteArray(env, (jsize)g_disc.pic1_size);
+        if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)g_disc.pic1_size, (const jbyte *)g_disc.pic1_png);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return arr;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getRcoImageCount(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    int n = g_disc_loaded ? g_disc.n_rco_images : 0;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getRcoImageName(JNIEnv *env, jclass clazz, jint idx) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    const char *s = (g_disc_loaded && idx >= 0 && idx < g_disc.n_rco_images) ? g_disc.rco_images[idx].name : "";
+    jstring r = (*env)->NewStringUTF(env, s);
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getRcoImagePng(JNIEnv *env, jclass clazz, jint idx) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    jbyteArray arr = NULL;
+    if (g_disc_loaded && idx >= 0 && idx < g_disc.n_rco_images && g_disc.rco_images[idx].data) {
+        size_t sz = g_disc.rco_images[idx].size;
+        arr = (*env)->NewByteArray(env, (jsize)sz);
+        if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)sz, (const jbyte *)g_disc.rco_images[idx].data);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return arr;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getClipCount(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    int n = g_disc_loaded ? g_disc.n_clips : 0;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getMainClipIndex(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    int best = 0;
+    uint64_t best_sz = 0;
+    if (g_disc_loaded) {
+        for (int i = 0; i < g_disc.n_clips; i++) {
+            if (g_disc.clips[i].mps_size > best_sz) {
+                best_sz = g_disc.clips[i].mps_size;
+                best = i;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return best;
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getClipDurationSec(JNIEnv *env, jclass clazz, jint clipIdx) {
+    (void)env; (void)clazz;
+    double dur = 0.0;
+    pthread_mutex_lock(&g_mu);
+    if (g_disc_loaded && clipIdx >= 0 && clipIdx < g_disc.n_clips) {
+        const umd_clip *c = &g_disc.clips[clipIdx];
+        if (c->n_ep > 0)
+            dur = (double)(c->ep[c->n_ep - 1].pts_90k - c->ep[0].pts_90k) / 90000.0;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return dur;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getClipName(JNIEnv *env, jclass clazz, jint clipIdx) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    const char *s = (g_disc_loaded && clipIdx >= 0 && clipIdx < g_disc.n_clips) ? g_disc.clips[clipIdx].clip_name : "";
+    jstring r = (*env)->NewStringUTF(env, s);
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getClipAudioTracks(JNIEnv *env, jclass clazz, jint clipIdx) {
+    (void)clazz;
+    jclass strCls = (*env)->FindClass(env, "java/lang/String");
+    pthread_mutex_lock(&g_mu);
+    if (!g_disc_loaded || clipIdx < 0 || clipIdx >= g_disc.n_clips) {
+        pthread_mutex_unlock(&g_mu);
+        return (*env)->NewObjectArray(env, 0, strCls, NULL);
+    }
+    const umd_clip *c = &g_disc.clips[clipIdx];
+    int n = 0;
+    for (int i = 0; i < c->n_streams; i++)
+        if (c->streams[i].kind == UMD_STREAM_AUDIO) n++;
+    jobjectArray arr = (*env)->NewObjectArray(env, n, strCls, NULL);
+    int k = 0;
+    for (int i = 0; i < c->n_streams; i++) {
+        if (c->streams[i].kind == UMD_STREAM_AUDIO) {
+            char buf[32];
+            snprintf(buf, sizeof buf, "%d:%s", (int)c->streams[i].sub_id,
+                     c->streams[i].lang[0] ? c->streams[i].lang : "und");
+            (*env)->SetObjectArrayElement(env, arr, k++, (*env)->NewStringUTF(env, buf));
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return arr;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getClipSubTracks(JNIEnv *env, jclass clazz, jint clipIdx) {
+    (void)clazz;
+    jclass strCls = (*env)->FindClass(env, "java/lang/String");
+    pthread_mutex_lock(&g_mu);
+    if (!g_disc_loaded || clipIdx < 0 || clipIdx >= g_disc.n_clips) {
+        pthread_mutex_unlock(&g_mu);
+        return (*env)->NewObjectArray(env, 0, strCls, NULL);
+    }
+    const umd_clip *c = &g_disc.clips[clipIdx];
+    int n = 0;
+    for (int i = 0; i < c->n_streams; i++)
+        if (c->streams[i].kind == UMD_STREAM_SUB) n++;
+    jobjectArray arr = (*env)->NewObjectArray(env, n, strCls, NULL);
+    int k = 0;
+    for (int i = 0; i < c->n_streams; i++) {
+        if (c->streams[i].kind == UMD_STREAM_SUB) {
+            char buf[32];
+            snprintf(buf, sizeof buf, "%d:%s", (int)c->streams[i].sub_id,
+                     c->streams[i].lang[0] ? c->streams[i].lang : "und");
+            (*env)->SetObjectArrayElement(env, arr, k++, (*env)->NewStringUTF(env, buf));
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return arr;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getPlaylistCount(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    int n = g_disc_loaded ? g_disc.n_playlists : 0;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getPlaylistName(JNIEnv *env, jclass clazz, jint idx) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    const char *s = (g_disc_loaded && idx >= 0 && idx < g_disc.n_playlists) ? g_disc.playlists[idx].name : "";
+    jstring r = (*env)->NewStringUTF(env, s);
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getPlaylistClipIndex(JNIEnv *env, jclass clazz, jint idx) {
+    (void)env; (void)clazz;
+    int ci = -1;
+    pthread_mutex_lock(&g_mu);
+    if (g_disc_loaded && idx >= 0 && idx < g_disc.n_playlists && g_disc.playlists[idx].n_items > 0)
+        ci = g_disc.playlists[idx].items[0].clip_index;
+    pthread_mutex_unlock(&g_mu);
+    return ci;
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getPlaylistStartSec(JNIEnv *env, jclass clazz, jint idx) {
+    (void)env; (void)clazz;
+    double s = 0.0;
+    pthread_mutex_lock(&g_mu);
+    if (g_disc_loaded && idx >= 0 && idx < g_disc.n_playlists && g_disc.playlists[idx].n_items > 0) {
+        const umd_play_item *it = &g_disc.playlists[idx].items[0];
+        double base = 1.0;
+        if (it->clip_index >= 0 && g_disc.clips[it->clip_index].n_ep > 0)
+            base = (double)g_disc.clips[it->clip_index].ep[0].pts_90k / 90000.0;
+        s = (double)it->in_pts_90k / 90000.0 - base;
+        if (s < 0.0) s = 0.0;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return s;
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getPlaylistDurationSec(JNIEnv *env, jclass clazz, jint idx) {
+    (void)env; (void)clazz;
+    double d = 0.0;
+    pthread_mutex_lock(&g_mu);
+    if (g_disc_loaded && idx >= 0 && idx < g_disc.n_playlists)
+        d = umd_playlist_duration_sec(&g_disc.playlists[idx]);
+    pthread_mutex_unlock(&g_mu);
+    return d;
+}
+
+/* ---- JNI: Playback & demux ----------------------------------------------- */
+
+JNIEXPORT jboolean JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_openStream(JNIEnv *env, jclass clazz,
+                                                  jint clipIdx, jint audioSubId, jint subSubId, jdouble startSec) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    close_demux_locked();
+    if (!g_disc_loaded || clipIdx < 0 || clipIdx >= g_disc.n_clips) {
+        pthread_mutex_unlock(&g_mu);
+        return JNI_FALSE;
+    }
+    const umd_clip *c = &g_disc.clips[clipIdx];
+    if (umd_demux_open(&g_dm, g_disc.fp, c, (int)audioSubId, (int)subSubId) != 0) {
+        pthread_mutex_unlock(&g_mu);
+        return JNI_FALSE;
+    }
+    g_dm_open = 1;
+    g_active_clip = clipIdx;
+    g_base_pts_sec = (c->n_ep > 0) ? ((double)c->ep[0].pts_90k / 90000.0) : 1.0;
+
+    uint32_t act = 0;
+    uint32_t sec = umd_clip_seek_sector(c, (uint32_t)((startSec + g_base_pts_sec) * 90000.0), &act);
+    umd_demux_seek_sector(&g_dm, sec);
+
+    if (!g_a_codec) g_a_codec = avcodec_find_decoder(AV_CODEC_ID_ATRAC3P);
+    if (!g_a_pkt) g_a_pkt = av_packet_alloc();
+    if (!g_a_fr)  g_a_fr  = av_frame_alloc();
+
+    pthread_mutex_unlock(&g_mu);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_closeStream(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    close_demux_locked();
+    pthread_mutex_unlock(&g_mu);
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_seekStream(JNIEnv *env, jclass clazz, jdouble targetSec) {
+    (void)env; (void)clazz;
+    double landed = targetSec;
+    pthread_mutex_lock(&g_mu);
+    if (g_dm_open && g_active_clip >= 0) {
+        const umd_clip *c = &g_disc.clips[g_active_clip];
+        if (targetSec < 0.0) targetSec = 0.0;
+        uint32_t act = 0;
+        uint32_t sec = umd_clip_seek_sector(c, (uint32_t)((targetSec + g_base_pts_sec) * 90000.0), &act);
+        umd_demux_seek_sector(&g_dm, sec);
+        g_es_len = 0;
+        g_es_pts_90k = -1;
+        g_es_next_pts_90k = -1;
+        g_es_scan_pos = 0;
+        if (g_a_ctx) avcodec_flush_buffers(g_a_ctx);
+        landed = (double)act / 90000.0 - g_base_pts_sec;
+        if (landed < 0.0) landed = 0.0;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return landed;
+}
+
+JNIEXPORT void JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_setTracks(JNIEnv *env, jclass clazz, jint audioSubId, jint subSubId) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    if (g_dm_open) {
+        g_dm.audio_sub_id = (int)audioSubId;
+        g_dm.sub_sub_id   = (int)subSubId;
+        g_dm.aud_len = 0;
+        g_dm.aud_pts = -1;
+        g_dm.sub_len = 0;
+        g_dm.sub_expected = 0;
+        if (g_a_ctx) avcodec_flush_buffers(g_a_ctx);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+/* Read next decoded packet into outMeta[0..5]:
+ *   outMeta[0] = type (0=EOF, 1=H264 AU, 2=PCM S16 stereo 48kHz, 3=PNG sub)
+ *   outMeta[1] = ptsUs
+ *   outMeta[2] = flags (video: isKey; sub: durUs)
+ *   outMeta[3] = extra1 (audio: sampleRate; sub: subX)
+ *   outMeta[4] = extra2 (audio: channels; sub: subY)
+ */
+/* Core O(N) demux + ATRAC3+ decode step.
+ * If out_direct is non-NULL with capacity out_cap, copies payload into it and returns
+ * byte count (>=0). If payload exceeds out_cap, leaves internal state intact? Actually
+ * caller allocates >= 512 KB for direct buffer so video AUs fit comfortably.
+ * Otherwise allocates a fresh jbyteArray into *out_arr. */
+static jint read_next_packet_locked(JNIEnv *env, uint8_t *out_direct, size_t out_cap,
+                                    jbyteArray *out_arr, jlong meta[5]) {
+    meta[0] = 0; meta[1] = 0; meta[2] = 0; meta[3] = 0; meta[4] = 0;
+    if (out_arr) *out_arr = NULL;
+    if (!g_dm_open) return 0;
+
+    for (;;) {
+        /* 1. Check if g_es_buf already holds a complete H.264 access unit between two AUDs.
+         * Uses g_es_scan_pos so finding a1 is strictly O(N) instead of O(N^2). */
+        if (g_es_len >= 8) {
+            ssize_t a0 = find_aud(g_es_buf, g_es_len, 0);
+            if (a0 >= 0) {
+                if (a0 > 0) {
+                    memmove(g_es_buf, g_es_buf + a0, g_es_len - (size_t)a0);
+                    g_es_len -= (size_t)a0;
+                    g_es_scan_pos = 4;
+                } else if (g_es_scan_pos < 4) {
+                    g_es_scan_pos = 4;
+                }
+                ssize_t a1 = (g_es_scan_pos < g_es_len)
+                    ? find_aud(g_es_buf, g_es_len, g_es_scan_pos)
+                    : -1;
+                if (a1 > 0) {
+                    size_t au_sz = (size_t)a1;
+                    int is_key = au_is_keyframe(g_es_buf, au_sz);
+                    int64_t pts_us = (g_es_pts_90k >= 0)
+                        ? (int64_t)(((double)g_es_pts_90k / 90000.0 - g_base_pts_sec) * 1000000.0)
+                        : 0;
+                    if (pts_us < 0) pts_us = 0;
+
+                    if (out_direct && au_sz <= out_cap) {
+                        memcpy(out_direct, g_es_buf, au_sz);
+                    } else if (out_arr) {
+                        jbyteArray arr = (*env)->NewByteArray(env, (jsize)au_sz);
+                        if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)au_sz, (const jbyte *)g_es_buf);
+                        *out_arr = arr;
+                    } else {
+                        /* Direct buffer too small: tell caller required size without dropping AU */
+                        return -(jint)au_sz;
+                    }
+                    memmove(g_es_buf, g_es_buf + au_sz, g_es_len - au_sz);
+                    g_es_len -= au_sz;
+                    g_es_scan_pos = 4;
+                    if (g_es_next_pts_90k >= 0) {
+                        g_es_pts_90k = g_es_next_pts_90k;
+                        g_es_next_pts_90k = -1;
+                    } else if (g_es_pts_90k >= 0) {
+                        g_es_pts_90k += 3003;
+                    }
+
+                    meta[0] = 1;
+                    meta[1] = pts_us;
+                    meta[2] = is_key ? 1 : 0;
+                    return (jint)au_sz;
+                } else {
+                    g_es_scan_pos = (g_es_len > 4) ? (g_es_len - 4) : 4;
+                }
+            } else {
+                g_es_len = 0;
+                g_es_scan_pos = 0;
+            }
+        }
+
+        /* 2. Read next demuxed packet from ISO */
+        umd_packet up;
+        int rr = umd_demux_next(&g_dm, &up);
+        if (rr <= 0) {
+            meta[0] = 0;
+            return 0;
+        }
+
+        if (up.type == UMD_PKT_VIDEO) {
+            if (up.pts_90k >= 0) {
+                if (g_es_len == 0) g_es_pts_90k = up.pts_90k;
+                else if (g_es_next_pts_90k < 0) g_es_next_pts_90k = up.pts_90k;
+            }
+            if (ensure_buf(&g_es_buf, &g_es_cap, g_es_len + up.size) == 0) {
+                memcpy(g_es_buf + g_es_len, up.data, up.size);
+                g_es_len += up.size;
+            }
+            continue;
+        }
+
+        if (up.type == UMD_PKT_AUDIO && g_a_codec && g_a_pkt && g_a_fr) {
+            if (!g_a_ctx || g_a_sr != up.sample_rate || g_a_ch != up.channels || g_a_fsz != up.frame_size) {
+                if (g_a_ctx) avcodec_free_context(&g_a_ctx);
+                g_a_ctx = avcodec_alloc_context3(g_a_codec);
+                if (g_a_ctx) {
+                    g_a_ctx->sample_rate = up.sample_rate;
+                    av_channel_layout_default(&g_a_ctx->ch_layout, up.channels);
+                    g_a_ctx->block_align = up.frame_size;
+                    if (avcodec_open2(g_a_ctx, g_a_codec, NULL) < 0) {
+                        LOGE("Failed to open ATRAC3+ decoder");
+                        avcodec_free_context(&g_a_ctx);
+                    } else {
+                        g_a_sr = up.sample_rate;
+                        g_a_ch = up.channels;
+                        g_a_fsz = up.frame_size;
+                    }
+                }
+            }
+            if (g_a_ctx && av_new_packet(g_a_pkt, (int)up.size) == 0) {
+                memcpy(g_a_pkt->data, up.data, up.size);
+                if (avcodec_send_packet(g_a_ctx, g_a_pkt) == 0) {
+                    if (avcodec_receive_frame(g_a_ctx, g_a_fr) == 0) {
+                        int nb = g_a_fr->nb_samples;
+                        int ch = g_a_fr->ch_layout.nb_channels;
+                        if (ch < 1) ch = 1;
+                        int out_ch = 2;
+                        size_t nbytes = (size_t)nb * (size_t)out_ch * sizeof(int16_t);
+                        if (ensure_buf(&g_out_buf, &g_out_cap, nbytes) == 0) {
+                            int16_t *dst = (int16_t *)g_out_buf;
+                            if (g_a_fr->format == AV_SAMPLE_FMT_FLTP) {
+                                const float *l = (const float *)g_a_fr->extended_data[0];
+                                const float *r = (ch > 1) ? (const float *)g_a_fr->extended_data[1] : l;
+                                for (int i = 0; i < nb; i++) {
+                                    dst[i * 2]     = flt_to_s16(l[i]);
+                                    dst[i * 2 + 1] = flt_to_s16(r[i]);
+                                }
+                            } else if (g_a_fr->format == AV_SAMPLE_FMT_FLT) {
+                                const float *s = (const float *)g_a_fr->extended_data[0];
+                                for (int i = 0; i < nb; i++) {
+                                    dst[i * 2]     = flt_to_s16(s[i * ch]);
+                                    dst[i * 2 + 1] = flt_to_s16(s[i * ch + (ch > 1 ? 1 : 0)]);
+                                }
+                            } else {
+                                memset(dst, 0, nbytes);
+                            }
+                            if (out_direct && nbytes <= out_cap) {
+                                memcpy(out_direct, dst, nbytes);
+                            } else if (out_arr) {
+                                jbyteArray arr = (*env)->NewByteArray(env, (jsize)nbytes);
+                                if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)nbytes, (const jbyte *)dst);
+                                *out_arr = arr;
+                            }
+                            int64_t pts_us = (up.pts_90k >= 0)
+                                ? (int64_t)(((double)up.pts_90k / 90000.0 - g_base_pts_sec) * 1000000.0)
+                                : 0;
+                            if (pts_us < 0) pts_us = 0;
+                            meta[0] = 2;
+                            meta[1] = pts_us;
+                            meta[3] = g_a_fr->sample_rate;
+                            meta[4] = out_ch;
+                            av_frame_unref(g_a_fr);
+                            av_packet_unref(g_a_pkt);
+                            return (jint)nbytes;
+                        }
+                        av_frame_unref(g_a_fr);
+                    }
+                }
+                av_packet_unref(g_a_pkt);
+            }
+            continue;
+        }
+
+        if (up.type == UMD_PKT_SUB && up.data && up.size > 0) {
+            int64_t pts_us = (up.pts_90k >= 0)
+                ? (int64_t)(((double)up.pts_90k / 90000.0 - g_base_pts_sec) * 1000000.0)
+                : 0;
+            if (pts_us < 0) pts_us = 0;
+            int64_t dur_us = (int64_t)((double)up.dur_90k / 90000.0 * 1000000.0);
+            if (dur_us <= 100000 || dur_us > 30000000) dur_us = 4000000;
+
+            if (out_direct && up.size <= out_cap) {
+                memcpy(out_direct, up.data, up.size);
+            } else if (out_arr) {
+                jbyteArray arr = (*env)->NewByteArray(env, (jsize)up.size);
+                if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)up.size, (const jbyte *)up.data);
+                *out_arr = arr;
+            }
+            meta[0] = 3;
+            meta[1] = pts_us;
+            meta[2] = dur_us;
+            meta[3] = up.sub_x;
+            meta[4] = up.sub_y;
+            return (jint)up.size;
+        }
+    }
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_nextPacket(JNIEnv *env, jclass clazz, jlongArray outMeta) {
+    (void)clazz;
+    jlong meta[5] = { 0, 0, 0, 0, 0 };
+    jbyteArray result = NULL;
+    pthread_mutex_lock(&g_mu);
+    read_next_packet_locked(env, NULL, 0, &result, meta);
+    pthread_mutex_unlock(&g_mu);
+    (*env)->SetLongArrayRegion(env, outMeta, 0, 5, meta);
+    return result;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_nextPacketDirect(JNIEnv *env, jclass clazz,
+                                                        jobject directBuf, jlongArray outMeta) {
+    (void)clazz;
+    jlong meta[5] = { 0, 0, 0, 0, 0 };
+    uint8_t *ptr = (uint8_t *)(*env)->GetDirectBufferAddress(env, directBuf);
+    jlong cap = (*env)->GetDirectBufferCapacity(env, directBuf);
+    jint n = 0;
+    if (ptr && cap > 0) {
+        pthread_mutex_lock(&g_mu);
+        n = read_next_packet_locked(env, ptr, (size_t)cap, NULL, meta);
+        pthread_mutex_unlock(&g_mu);
+    }
+    (*env)->SetLongArrayRegion(env, outMeta, 0, 5, meta);
+    return n;
+}

@@ -1,0 +1,53 @@
+package com.psprecomp.umdplayer;
+
+public final class UmdNative {
+    static {
+        System.loadLibrary("avcodec_atrac3p");
+        System.loadLibrary("umdplayer_jni");
+    }
+
+    public static native String   openDiscFd(int fd, String displayName);
+    public static native void     closeDisc();
+
+    public static native String   getTitle();
+    public static native String   getDiscId();
+    public static native String   getSystemVer();
+    public static native String   getRcoName();
+
+    public static native byte[]   getIcon0Png();
+    public static native byte[]   getPic1Png();
+    public static native int      getRcoImageCount();
+    public static native String   getRcoImageName(int index);
+    public static native byte[]   getRcoImagePng(int index);
+
+    public static native int      getClipCount();
+    public static native int      getMainClipIndex();
+    public static native String   getClipName(int clipIdx);
+    public static native double   getClipDurationSec(int clipIdx);
+    public static native String[] getClipAudioTracks(int clipIdx);
+    public static native String[] getClipSubTracks(int clipIdx);
+
+    public static native int      getPlaylistCount();
+    public static native String   getPlaylistName(int index);
+    public static native int      getPlaylistClipIndex(int index);
+    public static native double   getPlaylistStartSec(int index);
+    public static native double   getPlaylistDurationSec(int index);
+
+    public static native boolean  openStream(int clipIdx, int audioSubId, int subSubId, double startSec);
+    public static native void     closeStream();
+    public static native double   seekStream(double targetSec);
+    public static native void     setTracks(int audioSubId, int subSubId);
+
+    /**
+     * Returns next demuxed packet bytes, filling outMeta[0..4]:
+     *   [0] type: 0=EOF, 1=H264 Annex-B AU, 2=PCM S16 stereo, 3=PNG subtitle
+     *   [1] ptsUs
+     *   [2] video: isKey (0/1); sub: durUs
+     *   [3] audio: sampleRate; sub: subX
+     *   [4] audio: channels; sub: subY
+     */
+    public static native byte[]   nextPacket(long[] outMeta);
+    public static native int      nextPacketDirect(java.nio.ByteBuffer directBuf, long[] outMeta);
+
+    private UmdNative() {}
+}
