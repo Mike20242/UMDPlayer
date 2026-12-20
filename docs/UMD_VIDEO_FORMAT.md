@@ -62,7 +62,3 @@ Each pack begins with `00 00 01 BA`:
   - `frame_size = ((cfg & 0x3FF) + 1) * 8` (e.g. `0x483F` → 512 bytes, `0x482A` → 344 bytes)
   - Decodes directly with FFmpeg's `atrac3p` decoder without extra header metadata.
 - **`0xBD`, sub `0x80..0x8F` (Subtitles)**: 4-byte subheader, `uint16_be` payload length, `"0088"`, `uint32_be` duration (90 kHz), `uint16_be` `x`, `uint16_be` `y`, `uint16_be` width hint, `uint16_be` reserved, followed by a complete PNG image (may span multiple packs when larger than one sector).
-
-## Cross-Reference: `../rust-psp`
-
-UMD/PSMF ABI constants and EP-map structs in [psmf_defs.h](../include/psprecomp/psmf_defs.h) align with the MIT-licensed sibling repository `../rust-psp` (`psp/src/sys/umd.rs` and `psp/src/sys/psmf.rs`).

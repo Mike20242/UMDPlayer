@@ -1,12 +1,7 @@
 /* psprecomp — PSP UMD / PSMF binary constants and structures.
  *
  * Clean MIT-licensed C11 definitions matching the public Sony PSP ABI
- * documented in the sibling `../rust-psp` repository (MIT License):
- *   - psp/src/sys/umd.rs   (UmdType, UmdStateFlags)
- *   - psp/src/sys/psmf.rs  (ScePsmf_EP, ScePsmf_EntryPoint, ScePsmf_GroupStream)
- *
- * Keeping `rust-psp` external in `../rust-psp` lets UMDPlayer stay pure C11
- * with zero Rust toolchain requirements while staying aligned with PSP ABI specs.
+ * for UMD disc types, drive states, and PSMF/CLPI0088 EP map entries.
  */
 #ifndef PSPRECOMP_PSMF_DEFS_H
 #define PSPRECOMP_PSMF_DEFS_H
@@ -17,14 +12,14 @@
 extern "C" {
 #endif
 
-/* UMD disc types (matching rust-psp `psp::sys::UmdType`). */
+/* UMD disc types. */
 typedef enum {
     PSP_UMD_TYPE_GAME  = 0x10,
     PSP_UMD_TYPE_VIDEO = 0x20,
     PSP_UMD_TYPE_AUDIO = 0x40,
 } psp_umd_type;
 
-/* UMD drive state flags (matching rust-psp `psp::sys::UmdStateFlags`). */
+/* UMD drive state flags. */
 enum {
     PSP_UMD_NOT_PRESENT = 0x01,
     PSP_UMD_PRESENT     = 0x02,
