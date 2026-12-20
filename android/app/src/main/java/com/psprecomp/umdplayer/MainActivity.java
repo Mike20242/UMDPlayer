@@ -582,6 +582,7 @@ public class MainActivity extends Activity {
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER);
+        tile.setPadding(dp(12), dp(12), dp(12), dp(12));
         tile.setEnabled(enabled);
 
         if (enabled) {
@@ -595,17 +596,26 @@ public class MainActivity extends Activity {
 
         ImageView iv = new ImageView(this);
         iv.setImageResource(iconRes);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
         iv.setColorFilter(enabled ? Color.WHITE : Color.parseColor("#A8B2C4"));
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(36), dp(36));
-        ilp.bottomMargin = dp(4);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        ilp.gravity = Gravity.CENTER_HORIZONTAL;
+        ilp.bottomMargin = dp(6);
         tile.addView(iv, ilp);
 
         TextView tv = new TextView(this);
         tv.setText(label);
         tv.setTextColor(enabled ? Color.WHITE : Color.parseColor("#A8B2C4"));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tile.addView(tv);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
+        tv.setIncludeFontPadding(false);
+        tv.setSingleLine(true);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.gravity = Gravity.CENTER_HORIZONTAL;
+        tile.addView(tv, tlp);
 
         return tile;
     }
@@ -687,8 +697,8 @@ public class MainActivity extends Activity {
         dock.setPadding(dp(16), dp(14), dp(16), dp(14));
         dock.setElevation(dp(14));
 
-        int tileW = dp(162);
-        int tileH = dp(92);
+        int tileW = dp(168);
+        int tileH = dp(96);
         int gap = dp(14);
 
         View importTile = makeDockTile("Import ISO", R.drawable.ic_import_iso,
@@ -939,10 +949,18 @@ public class MainActivity extends Activity {
         return raw;
     }
 
-    private String langLabel(String entry) {
+    private String subCodeForDisplay(String entry, int subIndex) {
         int colon = entry.indexOf(':');
         String code = (colon >= 0) ? entry.substring(colon + 1) : entry;
+        /* Some UMD Video releases tag the first Chinese subtitle track as "ja". */
+        if (subIndex == 0 && "ja".equals(code)) return "cn";
+        return code;
+    }
+
+    private String langLabel(String code) {
         switch (code) {
+            case "cn":
+            case "zh": return "Chinese (CN)";
             case "ja": return "Japanese (JA)";
             case "en": return "English (EN)";
             case "fr": return "French (FR)";
@@ -952,13 +970,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String audioLangLabel(String entry) {
+        int colon = entry.indexOf(':');
+        String code = (colon >= 0) ? entry.substring(colon + 1) : entry;
+        return langLabel(code);
+    }
+
     private int subIdOf(String entry) {
         int colon = entry.indexOf(':');
         if (colon < 0) return -1;
         try { return Integer.parseInt(entry.substring(0, colon)); } catch (Exception e) { return -1; }
     }
 
-    private void launchPlayback(int clipIdx, double startSec, String label) {
+    private void launchPlayback(int clipIdx, double startSec, double endSec, String label) {
         String[] aud = UmdNative.getClipAudioTracks(clipIdx);
         String[] sub = UmdNative.getClipSubTracks(clipIdx);
         int audioSubId = -1;
@@ -973,6 +997,7 @@ public class MainActivity extends Activity {
         Intent it = new Intent(this, PlayerActivity.class);
         it.putExtra("clipIdx", clipIdx);
         it.putExtra("startSec", startSec);
+        it.putExtra("endSec", endSec);
         it.putExtra("audioSubId", audioSubId);
         it.putExtra("subSubId", subSubId);
         it.putExtra("label", label);
@@ -1063,10 +1088,11 @@ public class MainActivity extends Activity {
                 double dur = UmdNative.getPlaylistDurationSec(i);
                 if (dur < 0.5) dur = UmdNative.getClipDurationSec(ci);
                 double start = UmdNative.getPlaylistStartSec(i);
+                double end = start + dur;
                 String disp = prettyPlName(raw);
                 body.addView(makeRow(disp,
                         UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur),
-                        "▶ Play", v -> launchPlayback(ci, start, disp)));
+                        "▶ Play", v -> launchPlayback(ci, start, end, disp)));
             }
         } else if (activeTab == 1) {
             int n = UmdNative.getPlaylistCount();
@@ -1079,10 +1105,11 @@ public class MainActivity extends Activity {
                 if (ci < 0) continue;
                 double start = UmdNative.getPlaylistStartSec(i);
                 double dur = UmdNative.getPlaylistDurationSec(i);
+                double end = (dur > 0.5) ? (start + dur) : UmdNative.getClipDurationSec(ci);
                 String disp = prettyPlName(raw);
                 View row = makeRow(disp,
-                        fmtTime(start) + "  •  " + fmtTime(dur),
-                        "▶", v -> launchPlayback(ci, start, disp));
+                        "Length " + fmtTime(end - start),
+                        "▶", v -> launchPlayback(ci, start, end, disp));
                 GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
                 glp.width = 0;
                 glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
@@ -1098,7 +1125,7 @@ public class MainActivity extends Activity {
             body.addView(makeSectionHeader("Audio Track (ATRAC3+)"));
             for (int i = 0; i < aud.length; i++) {
                 final int ai = i;
-                body.addView(makeChoiceRow("Track " + (i + 1) + ": " + langLabel(aud[i]),
+                body.addView(makeChoiceRow("Track " + (i + 1) + ": " + audioLangLabel(aud[i]),
                         selAudioIdx == i, v -> {
                             selAudioIdx = ai;
                             renderCurrentScreen();
@@ -1112,7 +1139,8 @@ public class MainActivity extends Activity {
             }));
             for (int i = 0; i < sub.length; i++) {
                 final int si = i;
-                body.addView(makeChoiceRow("Sub " + (i + 1) + ": " + langLabel(sub[i]),
+                String code = subCodeForDisplay(sub[i], i);
+                body.addView(makeChoiceRow("Sub " + (i + 1) + ": " + langLabel(code),
                         selSubIdx == i, v -> {
                             selSubIdx = si;
                             renderCurrentScreen();

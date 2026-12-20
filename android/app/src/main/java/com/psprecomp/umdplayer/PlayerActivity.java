@@ -57,10 +57,18 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
     private int clipIdx;
     private double startSec;
-    private double durationSec;
+    private double endSec;
+    private double clipDurationSec;
+    private double viewDurationSec;
     private int audioSubId;
     private int subSubId;
     private String label;
+
+    private int videoDispW = 0;
+    private int videoDispH = 0;
+    private volatile Bitmap currentSubBitmap = null;
+    private final AtomicBoolean eofReached = new AtomicBoolean(false);
+    private final AtomicBoolean finishTriggered = new AtomicBoolean(false);
 
     private String[] audioTracks = new String[0];
     private String[] subTracks = new String[0];
@@ -123,12 +131,17 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
         clipIdx    = getIntent().getIntExtra("clipIdx", 0);
         startSec   = getIntent().getDoubleExtra("startSec", 0.0);
+        endSec     = getIntent().getDoubleExtra("endSec", -1.0);
         audioSubId = getIntent().getIntExtra("audioSubId", 0);
         subSubId   = getIntent().getIntExtra("subSubId", -1);
         label      = getIntent().getStringExtra("label");
         if (label == null) label = "UMD Video";
 
-        durationSec = UmdNative.getClipDurationSec(clipIdx);
+        clipDurationSec = UmdNative.getClipDurationSec(clipIdx);
+        if (endSec <= startSec + 0.5 || endSec > clipDurationSec + 1.0) {
+            endSec = clipDurationSec;
+        }
+        viewDurationSec = Math.max(0.1, endSec - startSec);
         audioTracks = UmdNative.getClipAudioTracks(clipIdx);
         subTracks   = UmdNative.getClipSubTracks(clipIdx);
         currentPtsSec = startSec;
@@ -146,8 +159,9 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         subView = new ImageView(this);
         subView.setScaleType(ImageView.ScaleType.FIT_CENTER);
         FrameLayout.LayoutParams subLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(72), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        subLp.bottomMargin = dp(24);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        subLp.bottomMargin = dp(20);
         root.addView(subView, subLp);
 
         // Top OSD
@@ -203,15 +217,16 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         seekBar.setMax(1000);
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
-                if (fromUser && durationSec > 0) {
-                    timeTv.setText(fmtTime(durationSec * p / 1000.0) + " / " + fmtTime(durationSec));
+                if (fromUser && viewDurationSec > 0) {
+                    double rel = viewDurationSec * p / 1000.0;
+                    timeTv.setText(fmtTime(rel) + " / " + fmtTime(viewDurationSec));
                 }
             }
             @Override public void onStartTrackingTouch(SeekBar sb) { userDragging = true; bumpOsd(); }
             @Override public void onStopTrackingTouch(SeekBar sb) {
                 userDragging = false;
-                if (durationSec > 0) {
-                    seekTargetSec = durationSec * sb.getProgress() / 1000.0;
+                if (viewDurationSec > 0) {
+                    seekTargetSec = startSec + (viewDurationSec * sb.getProgress() / 1000.0);
                     seekPending = true;
                 }
                 bumpOsd();
@@ -249,7 +264,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         back10.setTextColor(Color.WHITE);
         back10.setBackgroundColor(Color.TRANSPARENT);
         back10.setOnClickListener(v -> {
-            seekTargetSec = Math.max(0, currentPtsSec - 10);
+            seekTargetSec = Math.max(startSec, currentPtsSec - 10);
             seekPending = true;
             bumpOsd();
         });
@@ -261,7 +276,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         fwd10.setTextColor(Color.WHITE);
         fwd10.setBackgroundColor(Color.TRANSPARENT);
         fwd10.setOnClickListener(v -> {
-            seekTargetSec = Math.min(durationSec, currentPtsSec + 10);
+            seekTargetSec = Math.min(endSec, currentPtsSec + 10);
             seekPending = true;
             bumpOsd();
         });
@@ -298,10 +313,11 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
     private final Runnable uiTick = new Runnable() {
         @Override public void run() {
-            if (!userDragging && durationSec > 0.1) {
-                int p = (int) Math.max(0, Math.min(1000, (currentPtsSec / durationSec) * 1000.0));
+            if (!userDragging && viewDurationSec > 0.1) {
+                double rel = Math.max(0.0, Math.min(viewDurationSec, currentPtsSec - startSec));
+                int p = (int) Math.max(0, Math.min(1000, (rel / viewDurationSec) * 1000.0));
                 seekBar.setProgress(p);
-                timeTv.setText(fmtTime(currentPtsSec) + " / " + fmtTime(durationSec));
+                timeTv.setText(fmtTime(rel) + " / " + fmtTime(viewDurationSec));
             }
             if (osdVisible && !paused.get() && !userDragging &&
                     System.currentTimeMillis() - lastActivityMs > 3000) {
@@ -310,12 +326,54 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             }
             long curUs = (long) (currentPtsSec * 1000000.0);
             if (subEndUs > 0 && curUs > subEndUs) {
+                currentSubBitmap = null;
                 subView.setImageBitmap(null);
                 subEndUs = 0;
             }
             if (!isFinishing()) uiHandler.postDelayed(this, 120);
         }
     };
+
+    private void layoutSubtitleView(Bitmap bm) {
+        if (bm == null) return;
+        View parent = (View) surfaceView.getParent();
+        int vw = videoDispW > 0 ? videoDispW : (parent != null ? parent.getWidth() : 0);
+        int vh = videoDispH > 0 ? videoDispH : (parent != null ? parent.getHeight() : 0);
+        if (vw <= 0 || vh <= 0) return;
+
+        // Scale PSP 480x272 subtitle PNG proportionally inside the rendered video frame,
+        // kept slightly compact so subtitles sit comfortably inside the picture.
+        float scale = Math.min(vw / 480.0f, vh / 272.0f) * 0.72f;
+        int sw = Math.max(1, Math.round(bm.getWidth() * scale));
+        int sh = Math.max(1, Math.round(bm.getHeight() * scale));
+
+        int maxW = Math.round(vw * 0.80f);
+        int maxH = Math.round(vh * 0.16f);
+        if (sw > maxW) {
+            float r = (float) maxW / sw;
+            sw = maxW;
+            sh = Math.max(1, Math.round(sh * r));
+        }
+        if (sh > maxH) {
+            float r = (float) maxH / sh;
+            sh = maxH;
+            sw = Math.max(1, Math.round(sw * r));
+        }
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                sw, sh, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        lp.bottomMargin = Math.max(dp(10), Math.round(vh * 0.055f));
+        subView.setLayoutParams(lp);
+    }
+
+    private void finishPlaybackOnce() {
+        if (finishTriggered.compareAndSet(false, true)) {
+            running.set(false);
+            uiHandler.post(() -> {
+                if (!isFinishing()) finish();
+            });
+        }
+    }
 
     private void bumpOsd() {
         osdVisible = true;
@@ -344,7 +402,15 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         String aLbl = "Audio: —";
         for (String t : audioTracks) if (subIdOf(t) == audioSubId) aLbl = "Audio: " + langOf(t);
         String sLbl = "Sub: Off";
-        for (String t : subTracks) if (subIdOf(t) == subSubId) sLbl = "Sub: " + langOf(t);
+        for (int i = 0; i < subTracks.length; i++) {
+            String t = subTracks[i];
+            if (subIdOf(t) == subSubId) {
+                String code = langOf(t);
+                if (i == 0 && "ja".equals(code)) code = "cn";
+                sLbl = "Sub: " + code;
+                break;
+            }
+        }
         audioBtn.setText(aLbl);
         subBtn.setText(sLbl);
     }
@@ -424,7 +490,10 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         int tw, th;
         if (pw / ph > dar) { th = (int) ph; tw = (int) (ph * dar); }
         else { tw = (int) pw; th = (int) (pw / dar); }
+        videoDispW = tw;
+        videoDispH = th;
         surfaceView.setLayoutParams(new FrameLayout.LayoutParams(tw, th, Gravity.CENTER));
+        if (currentSubBitmap != null) layoutSubtitleView(currentSubBitmap);
     }
 
     private void startPipeline(Surface surface) {
@@ -455,6 +524,8 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         audioAnchorUs = -1;
         audioBaseHeadFrames = 0;
         audioSamplesWritten.set(0);
+        eofReached.set(false);
+        finishTriggered.set(false);
         running.set(true);
         paused.set(false);
 
@@ -544,7 +615,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                     audioAnchorUs = -1;
                     audioSamplesWritten.set(0);
                     currentPtsSec = landed;
-                    uiHandler.post(() -> { subView.setImageBitmap(null); subEndUs = 0; });
+                    uiHandler.post(() -> { currentSubBitmap = null; subView.setImageBitmap(null); subEndUs = 0; });
                     continue;
                 }
 
@@ -580,8 +651,8 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                 }
                 int type = (int) meta[0];
                 if (type == 0) {
-                    Thread.sleep(30);
-                    continue;
+                    eofReached.set(true);
+                    break;
                 }
                 if (n == 0) continue;
 
@@ -606,6 +677,8 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                         Bitmap bm = BitmapFactory.decodeByteArray(png, 0, png.length);
                         if (bm != null) {
                             uiHandler.post(() -> {
+                                currentSubBitmap = bm;
+                                layoutSubtitleView(bm);
                                 subView.setImageBitmap(bm);
                                 subEndUs = sEnd;
                             });
@@ -767,7 +840,13 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                         uiHandler.post(() -> adjustAspect(w, h));
                         continue;
                     }
-                    if (outIdx < 0) continue;
+                    if (outIdx < 0) {
+                        if (eofReached.get() && videoQueue.isEmpty()) {
+                            finishPlaybackOnce();
+                            break;
+                        }
+                        continue;
+                    }
                     ptsUs = bi.presentationTimeUs;
                 }
 
@@ -807,6 +886,12 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                 }
 
                 currentPtsSec = Math.max(0.0, ptsUs / 1_000_000.0);
+                // Stop individually at the episode/playlist end and auto-return to menu
+                if (endSec > startSec + 1.0 && currentPtsSec >= endSec - 0.08) {
+                    try { codec.releaseOutputBuffer(outIdx, true); } catch (IllegalStateException ignored) {}
+                    finishPlaybackOnce();
+                    break;
+                }
                 try {
                     if (diffUs < -80_000L) {
                         dropped++;
