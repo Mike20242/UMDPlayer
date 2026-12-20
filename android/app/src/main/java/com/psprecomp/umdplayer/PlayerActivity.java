@@ -79,7 +79,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     //   demuxThread -> videoQueue -> videoInThread -> MediaCodec -> videoOutThread -> Surface
     //               -> audioQueue -> audioThread   -> AudioTrack (master clock!)
     private final ArrayBlockingQueue<Packet> videoQueue = new ArrayBlockingQueue<>(96);
-    private final ArrayBlockingQueue<Packet> audioQueue = new ArrayBlockingQueue<>(96);
+    private final ArrayBlockingQueue<Packet> audioQueue = new ArrayBlockingQueue<>(192);
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean paused = new AtomicBoolean(false);
     private volatile boolean seekPending = false;
@@ -721,7 +721,12 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
         long wallStartNs = 0;
         long ptsBaseUs = -1;
+        long startWaitMs = System.currentTimeMillis();
         int lastEpoch = seekEpoch;
+        long lastLogMs = 0;
+        int rendered = 0, dropped = 0;
+        int pendingOutIdx = -1;
+        long pendingPtsUs = 0;
 
         while (running.get()) {
             try {
@@ -734,6 +739,8 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                     lastEpoch = seekEpoch;
                     wallStartNs = 0;
                     ptsBaseUs = -1;
+                    startWaitMs = System.currentTimeMillis();
+                    pendingOutIdx = -1;
                 }
 
                 MediaCodec codec;
@@ -741,30 +748,44 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                 if (codec == null) { Thread.sleep(10); continue; }
 
                 int outIdx;
-                try {
-                    outIdx = codec.dequeueOutputBuffer(bi, 10000);
-                } catch (IllegalStateException ise) {
-                    Thread.sleep(10);
-                    continue;
+                long ptsUs;
+                if (pendingOutIdx >= 0) {
+                    outIdx = pendingOutIdx;
+                    ptsUs = pendingPtsUs;
+                    pendingOutIdx = -1;
+                } else {
+                    try {
+                        outIdx = codec.dequeueOutputBuffer(bi, 10000);
+                    } catch (IllegalStateException ise) {
+                        Thread.sleep(10);
+                        continue;
+                    }
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        MediaFormat of = codec.getOutputFormat();
+                        int w = of.getInteger(MediaFormat.KEY_WIDTH);
+                        int h = of.getInteger(MediaFormat.KEY_HEIGHT);
+                        uiHandler.post(() -> adjustAspect(w, h));
+                        continue;
+                    }
+                    if (outIdx < 0) continue;
+                    ptsUs = bi.presentationTimeUs;
                 }
 
-                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    MediaFormat of = codec.getOutputFormat();
-                    int w = of.getInteger(MediaFormat.KEY_WIDTH);
-                    int h = of.getInteger(MediaFormat.KEY_HEIGHT);
-                    uiHandler.post(() -> adjustAspect(w, h));
-                    continue;
-                }
-                if (outIdx < 0) continue;
-
-                long ptsUs = bi.presentationTimeUs;
                 long masterUs = getMasterClockUs();
+                // Wait briefly for AudioTrack clock to start so video never blasts ahead at t=0
+                if (masterUs < 0 && System.currentTimeMillis() - startWaitMs < 600) {
+                    pendingOutIdx = outIdx;
+                    pendingPtsUs = ptsUs;
+                    Thread.sleep(8);
+                    continue;
+                }
+
                 long nowNs = System.nanoTime();
                 long diffUs;
                 if (masterUs >= 0) {
                     diffUs = ptsUs - masterUs;
-                    if (Math.abs(diffUs) > 1_500_000L) {
-                        // Major discontinuity (e.g., B-frame/edit jump): render immediately
+                    // Only treat extreme discontinuities (>15s) as a clock reset
+                    if (Math.abs(diffUs) > 15_000_000L) {
                         diffUs = 0;
                     }
                 } else {
@@ -776,19 +797,40 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                     diffUs = (targetNs - nowNs) / 1000L;
                 }
 
-                currentPtsSec = ptsUs / 1_000_000.0;
+                // If video is ahead of audio by >120ms, hold this frame without dropping or blasting!
+                if (diffUs > 120_000L) {
+                    pendingOutIdx = outIdx;
+                    pendingPtsUs = ptsUs;
+                    long sleepMs = Math.min(30L, (diffUs - 60_000L) / 1000L);
+                    Thread.sleep(Math.max(4L, sleepMs));
+                    continue;
+                }
+
+                currentPtsSec = Math.max(0.0, ptsUs / 1_000_000.0);
                 try {
                     if (diffUs < -80_000L) {
-                        // Far behind audio (>80ms): drop frame to snap right back in sync
+                        dropped++;
                         codec.releaseOutputBuffer(outIdx, false);
-                    } else if (diffUs > 10_000L && diffUs < 250_000L) {
-                        // Ahead of audio: let SurfaceFlinger present at the exact hardware VSync time
-                        long renderNs = nowNs + diffUs * 1000L;
-                        codec.releaseOutputBuffer(outIdx, renderNs);
+                    } else if (diffUs > 8_000L) {
+                        rendered++;
+                        codec.releaseOutputBuffer(outIdx, nowNs + diffUs * 1000L);
                     } else {
+                        rendered++;
                         codec.releaseOutputBuffer(outIdx, true);
                     }
                 } catch (IllegalStateException ignored) {}
+
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - lastLogMs >= 2000) {
+                    lastLogMs = nowMs;
+                    Log.i(TAG, String.format(Locale.US,
+                            "AVSYNC v=%.2fs a=%.2fs diff=%+.1fms ren=%d drop=%d qV=%d qA=%d",
+                            ptsUs / 1e6, masterUs >= 0 ? masterUs / 1e6 : -1.0,
+                            diffUs / 1000.0, rendered, dropped,
+                            videoQueue.size(), audioQueue.size()));
+                    rendered = 0;
+                    dropped = 0;
+                }
             } catch (InterruptedException ie) {
                 if (!running.get()) break;
             } catch (Throwable t) {

@@ -5,6 +5,7 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "psprecomp/umd_video.h"
+#include "psprecomp/psmf_defs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -987,7 +988,7 @@ int umd_disc_open_dir(const char *dir_path, umd_disc *out,
     struct dirent *de;
     while ((de = readdir(sd)) != NULL) {
         if (de->d_name[0] == '.' || !ieq_suffix(de->d_name, ".MPS")) continue;
-        char full[1400];
+        char full[1024];
         snprintf(full, sizeof(full), "%s/%s", stream_dir, de->d_name);
         struct stat st;
         if (stat(full, &st) != 0) continue;
@@ -1014,7 +1015,7 @@ int umd_disc_open_dir(const char *dir_path, umd_disc *out,
     if (out->n_clips > 1)
         qsort(out->clips, (size_t)out->n_clips, sizeof(umd_clip), cmp_clip_name);
 
-    /* Attach CLIPINF/*.CLP files */
+    /* Attach CLIPINF .CLP files */
     char clp_dir[1200];
     snprintf(clp_dir, sizeof(clp_dir), "%s/UMD_VIDEO/CLIPINF", dir_path);
     DIR *cd = opendir(clp_dir);
@@ -1034,7 +1035,7 @@ int umd_disc_open_dir(const char *dir_path, umd_disc *out,
         closedir(cd);
     }
 
-    /* Load first RESOURCE/*.RCO */
+    /* Load first RESOURCE .RCO */
     char rco_dir[1200];
     snprintf(rco_dir, sizeof(rco_dir), "%s/UMD_VIDEO/RESOURCE", dir_path);
     DIR *rd = opendir(rco_dir);

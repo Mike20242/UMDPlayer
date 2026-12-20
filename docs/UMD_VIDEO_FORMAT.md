@@ -53,10 +53,16 @@ Summary of the on-disc structures parsed by `src/umd_video.c`, verified against 
 ## `STREAM/*.MPS` (MPEG-PS, 2048-byte packs)
 
 Each pack begins with `00 00 01 BA`:
-- **`0xE0` (Video)**: H.264 Main Level 3, 720×480, 29.97 fps, delimited by AUD (`00 00 00 01 09`) NAL units.
+- **`0xE0` (Video)**: H.264 Main Level 3, 720×480, delimited by AUD (`00 00 00 01 09`) NAL units.
+  - On `Tom & Jerry Volume 1` (`00001.MPS`), the stream is **PAFF interlaced** (`bottom first`, 59.94 fields/s) — **2 AUDs per 29.97 fps frame (`1501.5` 90 kHz ticks = `16.683 ms` per AUD)**, with a PES PTS emitted only once per GOP (~11–18 frames).
+  - The Android JNI demuxer auto-calibrates `ticks_per_aud` from real GOP PES PTS deltas so both PAFF interlaced (`1501.5`) and progressive (`3003.0`) streams stay locked to the `AudioTrack` clock.
 - **`0xBD`, sub `0x00..0x0F` (Audio)**: 4-byte subheader followed by Sony ATRAC3+ packets with 8-byte header `0x0F 0xD0 B2 B3 00 00 00 00`:
   - `sr_idx = (cfg >> 13) & 7` (`0` = 32 kHz, `1` = 44.1 kHz, `2` = 48 kHz)
   - `channels = (cfg >> 10) & 7`
   - `frame_size = ((cfg & 0x3FF) + 1) * 8` (e.g. `0x483F` → 512 bytes, `0x482A` → 344 bytes)
   - Decodes directly with FFmpeg's `atrac3p` decoder without extra header metadata.
 - **`0xBD`, sub `0x80..0x8F` (Subtitles)**: 4-byte subheader, `uint16_be` payload length, `"0088"`, `uint32_be` duration (90 kHz), `uint16_be` `x`, `uint16_be` `y`, `uint16_be` width hint, `uint16_be` reserved, followed by a complete PNG image (may span multiple packs when larger than one sector).
+
+## Cross-Reference: `../rust-psp`
+
+UMD/PSMF ABI constants and EP-map structs in [psmf_defs.h](../include/psprecomp/psmf_defs.h) align with the MIT-licensed sibling repository `../rust-psp` (`psp/src/sys/umd.rs` and `psp/src/sys/psmf.rs`).

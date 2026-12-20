@@ -48,7 +48,11 @@ typedef struct {
 static uint8_t  *g_es_buf = NULL;
 static size_t    g_es_len = 0;
 static size_t    g_es_cap = 0;
-static int64_t   g_last_pts_90k = -1;
+static double    g_cur_pts_90k = -1.0;
+static double    g_ticks_per_aud = 1501.5; /* auto-calibrated from PES PTS deltas (1501.5=PAFF 59.94, 3003=29.97p) */
+static int       g_tpa_calibrated = 0;
+static int64_t   g_cal_anchor_pts = -1;
+static int       g_cal_aud_count = 0;
 static size_t    g_es_scan_pos = 0;
 static pts_tag   g_pts_q[PTS_Q_CAP];
 static int       g_pts_head = 0;
@@ -57,7 +61,9 @@ static int       g_pts_count = 0;
 static void pts_q_clear(void) {
     g_pts_head = 0;
     g_pts_count = 0;
-    g_last_pts_90k = -1;
+    g_cur_pts_90k = -1.0;
+    g_cal_anchor_pts = -1;
+    g_cal_aud_count = 0;
 }
 
 static void pts_q_push(size_t off, int64_t pts_90k) {
@@ -89,12 +95,32 @@ static int64_t pts_q_pop_for_au(size_t au_sz) {
         t->off = (t->off >= au_sz) ? (t->off - au_sz) : 0;
     }
     if (found >= 0) {
-        g_last_pts_90k = found;
+        /* Auto-calibrate ticks-per-AUD using real GOP PES PTS deltas! */
+        if (g_cal_anchor_pts >= 0 && g_cal_aud_count >= 4) {
+            double dt = (double)(found - g_cal_anchor_pts);
+            double measured = dt / (double)g_cal_aud_count;
+            if (measured >= 1000.0 && measured <= 4800.0) {
+                /* Snap cleanly to standard rates if close */
+                if (fabs(measured - 1501.5) < 120.0)      g_ticks_per_aud = 1501.5;
+                else if (fabs(measured - 3003.0) < 150.0) g_ticks_per_aud = 3003.0;
+                else if (fabs(measured - 3753.75) < 150.0) g_ticks_per_aud = 3753.75;
+                else                                       g_ticks_per_aud = measured;
+                if (!g_tpa_calibrated) {
+                    g_tpa_calibrated = 1;
+                    LOGI("Auto-calibrated video timing: %.2f ticks/AUD (%.3f ms/AUD, %d AUDs, dt=%.0f)",
+                         g_ticks_per_aud, g_ticks_per_aud / 90.0, g_cal_aud_count, dt);
+                }
+            }
+        }
+        g_cal_anchor_pts = found;
+        g_cal_aud_count = 1;
+        g_cur_pts_90k = (double)found;
         return found;
     }
-    if (g_last_pts_90k >= 0) {
-        g_last_pts_90k += 3003;
-        return g_last_pts_90k;
+    if (g_cur_pts_90k >= 0.0) {
+        g_cur_pts_90k += g_ticks_per_aud;
+        g_cal_aud_count++;
+        return (int64_t)(g_cur_pts_90k + 0.5);
     }
     return -1;
 }
@@ -139,6 +165,8 @@ static void close_demux_locked(void) {
     g_active_clip = -1;
     g_es_len = 0;
     g_es_scan_pos = 0;
+    g_tpa_calibrated = 0;
+    g_ticks_per_aud = 1501.5;
     pts_q_clear();
     if (g_a_ctx) { avcodec_free_context(&g_a_ctx); g_a_ctx = NULL; }
     g_a_sr = g_a_ch = g_a_fsz = 0;
@@ -673,7 +701,6 @@ static jint read_next_packet_locked(JNIEnv *env, uint8_t *out_direct, size_t out
                     int64_t pts_us = (au_pts_90k >= 0)
                         ? (int64_t)(((double)au_pts_90k / 90000.0 - g_base_pts_sec) * 1000000.0)
                         : 0;
-                    if (pts_us < 0) pts_us = 0;
 
                     if (out_direct && au_sz <= out_cap) {
                         memcpy(out_direct, g_es_buf, au_sz);
@@ -777,7 +804,6 @@ static jint read_next_packet_locked(JNIEnv *env, uint8_t *out_direct, size_t out
                             int64_t pts_us = (up.pts_90k >= 0)
                                 ? (int64_t)(((double)up.pts_90k / 90000.0 - g_base_pts_sec) * 1000000.0)
                                 : 0;
-                            if (pts_us < 0) pts_us = 0;
                             meta[0] = 2;
                             meta[1] = pts_us;
                             meta[3] = g_a_fr->sample_rate;
