@@ -31,6 +31,9 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -63,10 +66,27 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private int audioSubId;
     private int subSubId;
     private String label;
+    private boolean isFamilyGuyDisc1;
+
+    private static final class SubItem {
+        final Bitmap bitmap;
+        final long   startUs;
+        final long   endUs;
+        final int    subX;
+        final int    subY;
+        SubItem(Bitmap bitmap, long startUs, long endUs, int subX, int subY) {
+            this.bitmap = bitmap;
+            this.startUs = startUs;
+            this.endUs = endUs;
+            this.subX = subX;
+            this.subY = subY;
+        }
+    }
 
     private int videoDispW = 0;
     private int videoDispH = 0;
-    private volatile Bitmap currentSubBitmap = null;
+    private final List<SubItem> subQueue = new ArrayList<>();
+    private SubItem activeSub = null;
     private final AtomicBoolean eofReached = new AtomicBoolean(false);
     private final AtomicBoolean finishTriggered = new AtomicBoolean(false);
 
@@ -103,7 +123,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private final AtomicLong audioSamplesWritten = new AtomicLong(0);
 
     private volatile double currentPtsSec = 0.0;
-    private volatile long subEndUs = 0;
     private volatile MediaCodec activeCodec = null;
     private final Object codecLock = new Object();
 
@@ -135,6 +154,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         audioSubId = getIntent().getIntExtra("audioSubId", 0);
         subSubId   = getIntent().getIntExtra("subSubId", -1);
         label      = getIntent().getStringExtra("label");
+        isFamilyGuyDisc1 = getIntent().getBooleanExtra("isFamilyGuyDisc1", false);
         if (label == null) label = "UMD Video";
 
         clipDurationSec = UmdNative.getClipDurationSec(clipIdx);
@@ -311,6 +331,38 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         if (hasFocus) UiUtil.hideSystemBars(this);
     }
 
+    private void clearSubtitlesOnUi() {
+        synchronized (subQueue) {
+            subQueue.clear();
+        }
+        activeSub = null;
+        subView.setImageBitmap(null);
+    }
+
+    private void updateSubtitleDisplay(long nowUs) {
+        SubItem desired = null;
+        synchronized (subQueue) {
+            while (!subQueue.isEmpty() && subQueue.get(0).endUs <= nowUs) {
+                subQueue.remove(0);
+            }
+            for (SubItem it : subQueue) {
+                if (it.startUs <= nowUs && nowUs < it.endUs) {
+                    desired = it;
+                    break;
+                }
+            }
+        }
+        if (desired != activeSub) {
+            activeSub = desired;
+            if (desired != null) {
+                layoutSubtitleView(desired);
+                subView.setImageBitmap(desired.bitmap);
+            } else {
+                subView.setImageBitmap(null);
+            }
+        }
+    }
+
     private final Runnable uiTick = new Runnable() {
         @Override public void run() {
             if (!userDragging && viewDurationSec > 0.1) {
@@ -324,31 +376,31 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                 osdVisible = false;
                 applyOsdVisibility();
             }
-            long curUs = (long) (currentPtsSec * 1000000.0);
-            if (subEndUs > 0 && curUs > subEndUs) {
-                currentSubBitmap = null;
-                subView.setImageBitmap(null);
-                subEndUs = 0;
-            }
-            if (!isFinishing()) uiHandler.postDelayed(this, 120);
+            long masterUs = getMasterClockUs();
+            long nowUs = (masterUs >= 0) ? masterUs : (long) (currentPtsSec * 1_000_000.0);
+            updateSubtitleDisplay(nowUs);
+            if (!isFinishing()) uiHandler.postDelayed(this, 40);
         }
     };
 
-    private void layoutSubtitleView(Bitmap bm) {
-        if (bm == null) return;
+    private void layoutSubtitleView(SubItem item) {
+        if (item == null || item.bitmap == null) return;
+        Bitmap bm = item.bitmap;
         View parent = (View) surfaceView.getParent();
         int vw = videoDispW > 0 ? videoDispW : (parent != null ? parent.getWidth() : 0);
         int vh = videoDispH > 0 ? videoDispH : (parent != null ? parent.getHeight() : 0);
         if (vw <= 0 || vh <= 0) return;
 
-        // Scale PSP 480x272 subtitle PNG proportionally inside the rendered video frame,
-        // kept slightly compact so subtitles sit comfortably inside the picture.
-        float scale = Math.min(vw / 480.0f, vh / 272.0f) * 0.72f;
+        float sx = vw / 480.0f;
+        float sy = vh / 272.0f;
+        float scale = Math.min(sx, sy) * 0.78f;
+
         int sw = Math.max(1, Math.round(bm.getWidth() * scale));
         int sh = Math.max(1, Math.round(bm.getHeight() * scale));
 
-        int maxW = Math.round(vw * 0.80f);
-        int maxH = Math.round(vh * 0.16f);
+        boolean isVertical = bm.getHeight() > bm.getWidth() * 1.6f;
+        int maxW = Math.round(vw * (isVertical ? 0.25f : 0.82f));
+        int maxH = Math.round(vh * (isVertical ? 0.60f : 0.18f));
         if (sw > maxW) {
             float r = (float) maxW / sw;
             sw = maxW;
@@ -360,9 +412,21 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             sw = Math.max(1, Math.round(sw * r));
         }
 
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                sw, sh, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        lp.bottomMargin = Math.max(dp(10), Math.round(vh * 0.055f));
+        FrameLayout.LayoutParams lp;
+        if (item.subY > 0 && item.subY < 130) {
+            /* Top or vertical side subtitle placed in PSP 480x272 coords */
+            int xPx = Math.round(item.subX * sx) + ((parent.getWidth() - vw) / 2);
+            int yPx = Math.round(item.subY * sy) + ((parent.getHeight() - vh) / 2);
+            if (xPx + sw > ((parent.getWidth() + vw) / 2)) xPx = ((parent.getWidth() + vw) / 2) - sw - dp(6);
+            if (yPx + sh > ((parent.getHeight() + vh) / 2)) yPx = ((parent.getHeight() + vh) / 2) - sh - dp(6);
+            lp = new FrameLayout.LayoutParams(sw, sh, Gravity.TOP | Gravity.START);
+            lp.leftMargin = Math.max(0, xPx);
+            lp.topMargin = Math.max(0, yPx);
+        } else {
+            /* Standard bottom horizontal subtitle centered inside the video picture */
+            lp = new FrameLayout.LayoutParams(sw, sh, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            lp.bottomMargin = Math.max(dp(10), Math.round(vh * 0.055f));
+        }
         subView.setLayoutParams(lp);
     }
 
@@ -400,7 +464,15 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
     private void updateTrackButtons() {
         String aLbl = "Audio: —";
-        for (String t : audioTracks) if (subIdOf(t) == audioSubId) aLbl = "Audio: " + langOf(t);
+        for (int i = 0; i < audioTracks.length; i++) {
+            String t = audioTracks[i];
+            if (subIdOf(t) == audioSubId) {
+                String code = langOf(t);
+                if (isFamilyGuyDisc1 && i == 2 && "en".equals(code)) code = "cm";
+                aLbl = "Audio: " + code;
+                break;
+            }
+        }
         String sLbl = "Sub: Off";
         for (int i = 0; i < subTracks.length; i++) {
             String t = subTracks[i];
@@ -435,8 +507,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             if (cur + 1 < subTracks.length) subSubId = subIdOf(subTracks[cur + 1]);
             else subSubId = -1;
         }
-        subView.setImageBitmap(null);
-        subEndUs = 0;
+        clearSubtitlesOnUi();
         trackChangePending = true;
         updateTrackButtons();
         bumpOsd();
@@ -493,7 +564,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         videoDispW = tw;
         videoDispH = th;
         surfaceView.setLayoutParams(new FrameLayout.LayoutParams(tw, th, Gravity.CENTER));
-        if (currentSubBitmap != null) layoutSubtitleView(currentSubBitmap);
+        if (activeSub != null) layoutSubtitleView(activeSub);
     }
 
     private void startPipeline(Surface surface) {
@@ -615,7 +686,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                     audioAnchorUs = -1;
                     audioSamplesWritten.set(0);
                     currentPtsSec = landed;
-                    uiHandler.post(() -> { currentSubBitmap = null; subView.setImageBitmap(null); subEndUs = 0; });
+                    uiHandler.post(this::clearSubtitlesOnUi);
                     continue;
                 }
 
@@ -671,17 +742,25 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                         if (audioQueue.offer(p, 15, TimeUnit.MILLISECONDS)) break;
                     }
                 } else if (type == 3) {
+                    final long sStart = meta[1];
                     final long sEnd = meta[1] + meta[2];
+                    final int sX = (int) meta[3];
+                    final int sY = (int) meta[4];
+                    final int epoch = seekEpoch;
                     final byte[] png = copy;
                     subExecutor.execute(() -> {
+                        if (epoch != seekEpoch) return;
                         Bitmap bm = BitmapFactory.decodeByteArray(png, 0, png.length);
                         if (bm != null) {
-                            uiHandler.post(() -> {
-                                currentSubBitmap = bm;
-                                layoutSubtitleView(bm);
-                                subView.setImageBitmap(bm);
-                                subEndUs = sEnd;
-                            });
+                            synchronized (subQueue) {
+                                subQueue.add(new SubItem(bm, sStart, sEnd, sX, sY));
+                                subQueue.sort(Comparator.comparingLong(it -> it.startUs));
+                            }
+                            Log.i(TAG, String.format(Locale.US,
+                                    "SUB decoded %dx%d at (%d,%d) [%.2fs -> %.2fs]",
+                                    bm.getWidth(), bm.getHeight(), sX, sY, sStart / 1e6, sEnd / 1e6));
+                        } else {
+                            Log.w(TAG, "SUB PNG decode failed (" + png.length + " bytes)");
                         }
                     });
                 }

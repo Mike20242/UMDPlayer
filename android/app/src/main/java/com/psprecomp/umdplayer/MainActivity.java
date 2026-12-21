@@ -79,6 +79,9 @@ public class MainActivity extends Activity {
     }
 
     private FrameLayout root;
+    private View homeHeroText = null;
+    private View homeBrandPill = null;
+    private View homeDock = null;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final List<DiscEntry> library = new ArrayList<>();
     private String selectedDir = null;
@@ -429,12 +432,20 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void setHomeChromeVisible(boolean visible) {
+        int vis = visible ? View.VISIBLE : View.GONE;
+        if (homeHeroText != null) homeHeroText.setVisibility(vis);
+        if (homeBrandPill != null) homeBrandPill.setVisibility(vis);
+        if (homeDock != null) homeDock.setVisibility(vis);
+    }
+
     private void startExtraction(int fd) {
         extracting.set(true);
         cancelExtract.set(false);
+        setHomeChromeVisible(false);
 
         FrameLayout overlay = new FrameLayout(this);
-        overlay.setBackgroundColor(Color.parseColor("#CC070A12"));
+        overlay.setBackgroundColor(Color.parseColor("#F5070A12"));
         overlay.setClickable(true);
 
         LinearLayout box = new LinearLayout(this);
@@ -509,6 +520,7 @@ public class MainActivity extends Activity {
             uiHandler.post(() -> {
                 extracting.set(false);
                 root.removeView(overlay);
+                setHomeChromeVisible(true);
                 if (err != null) {
                     Toast.makeText(this,
                             "WRONG_ISO".equals(err) ? WRONG_ISO_MSG : err,
@@ -658,6 +670,7 @@ public class MainActivity extends Activity {
 
         root.addView(heroText, new FrameLayout.LayoutParams(
                 dp(520), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
+        homeHeroText = heroText;
 
         // Minimal top-right brand pill
         LinearLayout brandPill = new LinearLayout(this);
@@ -685,6 +698,7 @@ public class MainActivity extends Activity {
         bpLp.topMargin = dp(28);
         bpLp.rightMargin = dp(32);
         root.addView(brandPill, bpLp);
+        homeBrandPill = brandPill;
 
         // Floating frosted-glass Apple TV-style dock with 3 tiles:
         // Import ISO | Play Movie | Library
@@ -733,6 +747,8 @@ public class MainActivity extends Activity {
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         dockLp.bottomMargin = dp(24);
         root.addView(dock, dockLp);
+        homeDock = dock;
+        if (extracting.get()) setHomeChromeVisible(false);
     }
 
     /* ---- Screen 2: Streaming-Service-Style Library ------------------------ */
@@ -936,14 +952,75 @@ public class MainActivity extends Activity {
         return String.format(Locale.US, "%02d:%02d", m, s);
     }
 
+    private static final String[] TOM_AND_JERRY_VOL1_EPS = {
+        "Flirty Birdy",
+        "The Cat Above and the Mouse Below",
+        "Jerry's Diary",
+        "Cat's Me-Ouch",
+        "That's My Pup!",
+        "Duel Personality",
+        "Guided Mouse-ille",
+        "Just Ducky",
+        "The Haunted Mouse",
+        "Neapolitan Mouse",
+        "Jerry-Go-Round",
+        "Kitty Foiled",
+        "Much Ado About Mousing",
+        "Penthouse Mouse"
+    };
+
+    private static final String[] FAMILY_GUY_S1_DISC1_EPS = {
+        "Death Has a Shadow",
+        "I Never Met the Dead Man",
+        "Chitty Chitty Death Bang",
+        "Mind Over Murder",
+        "A Hero Sits Next Door",
+        "The Son Also Draws"
+    };
+
+    private boolean isFamilyGuyVol1Disc1() {
+        String id = UmdNative.getDiscId();
+        String title = UmdNative.getTitle();
+        return (id != null && id.contains("Family Guy Vol 1 Disc 1"))
+                || (title != null && title.contains("Family Guy Vol. 1 (Disc 1)"))
+                || (selectedDir != null && selectedDir.endsWith("FamilyGuyVol1Disc1"));
+    }
+
+    private boolean hasSplitEpisodesTab() {
+        if (isFamilyGuyVol1Disc1()) return false;
+        int n = UmdNative.getPlaylistCount();
+        for (int i = 0; i < n; i++) {
+            if (UmdNative.getPlaylistName(i).contains("_Ep")) return true;
+        }
+        return false;
+    }
+
     private String prettyPlName(String raw) {
         if (raw.equals("1_Blk")) return "Spacer (Black)";
         if (raw.equals("2_Pre")) return "Opening / Warning";
         if (raw.equals("3_Main")) return "Play Full Feature";
         if (raw.equals("4_tokuten")) return "Bonus Feature (特典)";
         if (raw.equals("5_Still")) return "Still Gallery";
+        if (isFamilyGuyVol1Disc1() && raw.startsWith("Episode")) {
+            try {
+                int epNum = Integer.parseInt(raw.substring(7).trim());
+                if (epNum >= 1 && epNum <= FAMILY_GUY_S1_DISC1_EPS.length) {
+                    return FAMILY_GUY_S1_DISC1_EPS[epNum - 1];
+                }
+            } catch (NumberFormatException ignored) {}
+        }
         int ep = raw.indexOf("_Ep");
-        if (ep >= 0) return "Episode " + raw.substring(ep + 3);
+        if (ep >= 0) {
+            String numStr = raw.substring(ep + 3);
+            try {
+                int epNum = Integer.parseInt(numStr);
+                String discId = UmdNative.getDiscId();
+                if ("NFPA-64829".equals(discId) && epNum >= 1 && epNum <= TOM_AND_JERRY_VOL1_EPS.length) {
+                    return TOM_AND_JERRY_VOL1_EPS[epNum - 1];
+                }
+            } catch (NumberFormatException ignored) {}
+            return "Episode " + numStr;
+        }
         int us = raw.indexOf('_');
         if (us >= 0 && us + 1 < raw.length()) return raw.substring(us + 1);
         return raw;
@@ -957,8 +1034,17 @@ public class MainActivity extends Activity {
         return code;
     }
 
+    private String audioCodeForDisplay(String entry, int audioIndex) {
+        int colon = entry.indexOf(':');
+        String code = (colon >= 0) ? entry.substring(colon + 1) : entry;
+        /* Family Guy Vol. 1 (Disc 1) English Track 3 is the episode commentary track. */
+        if (isFamilyGuyVol1Disc1() && audioIndex == 2 && "en".equals(code)) return "cm";
+        return code;
+    }
+
     private String langLabel(String code) {
         switch (code) {
+            case "cm": return "Commentary (CM)";
             case "cn":
             case "zh": return "Chinese (CN)";
             case "ja": return "Japanese (JA)";
@@ -970,10 +1056,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String audioLangLabel(String entry) {
-        int colon = entry.indexOf(':');
-        String code = (colon >= 0) ? entry.substring(colon + 1) : entry;
-        return langLabel(code);
+    private String audioLangLabel(String entry, int audioIndex) {
+        return langLabel(audioCodeForDisplay(entry, audioIndex));
     }
 
     private int subIdOf(String entry) {
@@ -1001,6 +1085,7 @@ public class MainActivity extends Activity {
         it.putExtra("audioSubId", audioSubId);
         it.putExtra("subSubId", subSubId);
         it.putExtra("label", label);
+        it.putExtra("isFamilyGuyDisc1", isFamilyGuyVol1Disc1());
         startActivity(it);
     }
 
@@ -1047,24 +1132,35 @@ public class MainActivity extends Activity {
         hdr.addView(idBadge);
         page.addView(hdr);
 
+        boolean showEpisodes = hasSplitEpisodesTab();
+        if (!showEpisodes && activeTab == 1) activeTab = 0;
+
+        List<String> tabNames = new ArrayList<>();
+        List<Integer> tabIds = new ArrayList<>();
+        tabNames.add("Playlists");    tabIds.add(0);
+        if (showEpisodes) {
+            tabNames.add("Episodes"); tabIds.add(1);
+        }
+        tabNames.add("Audio & Subs"); tabIds.add(2);
+        tabNames.add("RCO Art");      tabIds.add(3);
+
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         tabs.setPadding(dp(24), dp(10), dp(24), dp(8));
-        String[] tabNames = {"Playlists", "Episodes", "Audio & Subs", "RCO Art"};
-        for (int i = 0; i < 4; i++) {
-            final int ti = i;
+        for (int i = 0; i < tabNames.size(); i++) {
+            final int ti = tabIds.get(i);
             TextView tv = new TextView(this);
-            tv.setText(tabNames[i]);
+            tv.setText(tabNames.get(i));
             tv.setGravity(Gravity.CENTER);
             tv.setTextColor(COL_TEXT);
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            tv.setTypeface(activeTab == i ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            tv.setBackground(roundBg(activeTab == i ? COL_ACCENT : Color.parseColor("#661A2232"),
-                    activeTab == i ? COL_ACCENT : COL_BORDER, 18));
+            tv.setTypeface(activeTab == ti ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            tv.setBackground(roundBg(activeTab == ti ? COL_ACCENT : Color.parseColor("#661A2232"),
+                    activeTab == ti ? COL_ACCENT : COL_BORDER, 18));
             tv.setPadding(dp(8), dp(9), dp(8), dp(9));
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i < 3) tlp.rightMargin = dp(8);
+            if (i < tabNames.size() - 1) tlp.rightMargin = dp(8);
             tv.setOnClickListener(v -> {
                 activeTab = ti;
                 renderCurrentScreen();
@@ -1090,8 +1186,10 @@ public class MainActivity extends Activity {
                 double start = UmdNative.getPlaylistStartSec(i);
                 double end = start + dur;
                 String disp = prettyPlName(raw);
-                body.addView(makeRow(disp,
-                        UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur),
+                String subLine = (isFamilyGuyVol1Disc1() && raw.startsWith("Episode"))
+                        ? ("Episode " + raw.substring(7).trim() + "  •  " + fmtTime(dur))
+                        : (UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur));
+                body.addView(makeRow(disp, subLine,
                         "▶ Play", v -> launchPlayback(ci, start, end, disp)));
             }
         } else if (activeTab == 1) {
@@ -1107,8 +1205,10 @@ public class MainActivity extends Activity {
                 double dur = UmdNative.getPlaylistDurationSec(i);
                 double end = (dur > 0.5) ? (start + dur) : UmdNative.getClipDurationSec(ci);
                 String disp = prettyPlName(raw);
+                int epPos = raw.indexOf("_Ep");
+                String epTag = (epPos >= 0) ? ("Episode " + raw.substring(epPos + 3) + "  •  ") : "";
                 View row = makeRow(disp,
-                        "Length " + fmtTime(end - start),
+                        epTag + fmtTime(end - start),
                         "▶", v -> launchPlayback(ci, start, end, disp));
                 GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
                 glp.width = 0;
@@ -1125,7 +1225,7 @@ public class MainActivity extends Activity {
             body.addView(makeSectionHeader("Audio Track (ATRAC3+)"));
             for (int i = 0; i < aud.length; i++) {
                 final int ai = i;
-                body.addView(makeChoiceRow("Track " + (i + 1) + ": " + audioLangLabel(aud[i]),
+                body.addView(makeChoiceRow("Track " + (i + 1) + ": " + audioLangLabel(aud[i], i),
                         selAudioIdx == i, v -> {
                             selAudioIdx = ai;
                             renderCurrentScreen();

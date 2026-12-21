@@ -1321,34 +1321,34 @@ int umd_demux_next(umd_demux *dm, umd_packet *out) {
                 }
 
                 /* Subtitle PNG stream */
-                if (dm->sub_sub_id >= 0 && sub_id == (uint8_t)dm->sub_sub_id && pay_len > 4) {
-                    const uint8_t *sp = pay + 4;
-                    size_t sl = pay_len - 4;
-                    /* New subtitle packet starts with uint16_be len + "0088" */
-                    if (sl >= 18 && memcmp(sp + 2, "0088", 4) == 0) {
-                        uint16_t sub_len = rd16_be(sp);
-                        dm->sub_dur = rd32_be(sp + 6);
-                        dm->sub_x   = rd16_be(sp + 10);
-                        dm->sub_y   = rd16_be(sp + 12);
-                        dm->sub_w   = rd16_be(sp + 14);
+                if (dm->sub_sub_id >= 0 && sub_id == (uint8_t)dm->sub_sub_id && pay_len > 2) {
+                    /* Start packet:  4-byte header (sub_id, 00, 00, 00) + len(2) + "0088"(4) + dur(4) + x(2) + y(2) + w(2) + pad(2) + PNG
+                     * Cont. packet:  2-byte header (sub_id, 00) + raw PNG continuation bytes! */
+                    if (pay_len >= 22 && memcmp(pay + 6, "0088", 4) == 0) {
+                        uint16_t sub_len = rd16_be(pay + 4);
+                        dm->sub_dur = rd32_be(pay + 10);
+                        dm->sub_x   = rd16_be(pay + 14);
+                        dm->sub_y   = rd16_be(pay + 16);
+                        dm->sub_w   = rd16_be(pay + 18);
                         dm->sub_pts = pts;
                         dm->sub_cur_id = sub_id;
                         dm->sub_len = 0;
                         dm->sub_expected = (sub_len > 16) ? (size_t)(sub_len - 16) : 0;
-                        size_t png_avail = sl - 18;
+                        size_t png_avail = pay_len - 22;
                         if (ensure_cap(&dm->sub_buf, &dm->sub_cap, png_avail + 4096) != 0) return -1;
-                        memcpy(dm->sub_buf, sp + 18, png_avail);
+                        memcpy(dm->sub_buf, pay + 22, png_avail);
                         dm->sub_len = png_avail;
                     } else if (dm->sub_expected > 0 && sub_id == dm->sub_cur_id) {
-                        if (ensure_cap(&dm->sub_buf, &dm->sub_cap, dm->sub_len + sl) != 0) return -1;
-                        memcpy(dm->sub_buf + dm->sub_len, sp, sl);
-                        dm->sub_len += sl;
+                        const uint8_t *cp = pay + 2;
+                        size_t cl = pay_len - 2;
+                        if (ensure_cap(&dm->sub_buf, &dm->sub_cap, dm->sub_len + cl) != 0) return -1;
+                        memcpy(dm->sub_buf + dm->sub_len, cp, cl);
+                        dm->sub_len += cl;
                     }
 
                     /* Emit once we have the full PNG (verify IEND + 4-byte CRC) */
                     if (dm->sub_expected > 0 && dm->sub_len >= dm->sub_expected) {
                         size_t emit_len = dm->sub_len;
-                        /* Trim trailing padding past PNG IEND chunk if present */
                         if (emit_len >= 16 && memcmp(dm->sub_buf, "\x89PNG\r\n\x1a\n", 8) == 0) {
                             size_t c = 8;
                             while (c + 12 <= emit_len) {
