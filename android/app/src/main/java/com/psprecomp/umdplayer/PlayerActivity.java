@@ -66,7 +66,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private int audioSubId;
     private int subSubId;
     private String label;
-    private boolean isFamilyGuyDisc1;
 
     private static final class SubItem {
         final Bitmap bitmap;
@@ -154,7 +153,6 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         audioSubId = getIntent().getIntExtra("audioSubId", 0);
         subSubId   = getIntent().getIntExtra("subSubId", -1);
         label      = getIntent().getStringExtra("label");
-        isFamilyGuyDisc1 = getIntent().getBooleanExtra("isFamilyGuyDisc1", false);
         if (label == null) label = "UMD Video";
 
         clipDurationSec = UmdNative.getClipDurationSec(clipIdx);
@@ -464,15 +462,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
     private void updateTrackButtons() {
         String aLbl = "Audio: —";
-        for (int i = 0; i < audioTracks.length; i++) {
-            String t = audioTracks[i];
-            if (subIdOf(t) == audioSubId) {
-                String code = langOf(t);
-                if (isFamilyGuyDisc1 && i == 2 && "en".equals(code)) code = "cm";
-                aLbl = "Audio: " + code;
-                break;
-            }
-        }
+        for (String t : audioTracks) if (subIdOf(t) == audioSubId) aLbl = "Audio: " + langOf(t);
         String sLbl = "Sub: Off";
         for (int i = 0; i < subTracks.length; i++) {
             String t = subTracks[i];

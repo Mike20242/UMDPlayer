@@ -80,7 +80,7 @@ public class MainActivity extends Activity {
 
     private FrameLayout root;
     private View homeHeroText = null;
-    private View homeBrandPill = null;
+    private View homeTopRight = null;
     private View homeDock = null;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final List<DiscEntry> library = new ArrayList<>();
@@ -435,8 +435,31 @@ public class MainActivity extends Activity {
     private void setHomeChromeVisible(boolean visible) {
         int vis = visible ? View.VISIBLE : View.GONE;
         if (homeHeroText != null) homeHeroText.setVisibility(vis);
-        if (homeBrandPill != null) homeBrandPill.setVisibility(vis);
+        if (homeTopRight != null) homeTopRight.setVisibility(vis);
         if (homeDock != null) homeDock.setVisibility(vis);
+    }
+
+    private void showAboutDialog() {
+        String msg =
+                "UMDPlayer v0.1.0-exp\n"
+                + "Experimental PSP UMD Video player for Android (arm64-v8a).\n\n"
+                + "Functions:\n"
+                + "• Import & validate UMD Video ISOs (rejects non-video ISOs)\n"
+                + "• Extract and remember discs in /sdcard/UMDPlayer/<catalog_id>/\n"
+                + "• Streaming-style Library with hold-to-delete\n"
+                + "• Hardware H.264 video (MediaCodec) & ATRAC3+ audio (AudioTrack)\n"
+                + "• Multi-track audio, time-synced PNG subtitles & EP-map seeking\n"
+                + "• Built-in RCO menu texture browser\n\n"
+                + "Credits:\n"
+                + "• Built on psprecomp (MIT License)\n"
+                + "  https://github.com/sp00nznet/psprecomp\n"
+                + "• ATRAC3+ audio decoded via minimal FFmpeg libavcodec (LGPL-2.1+)";
+
+        new AlertDialog.Builder(this)
+                .setTitle("About UMDPlayer")
+                .setMessage(msg)
+                .setPositiveButton("Close", null)
+                .show();
     }
 
     private void startExtraction(int fd) {
@@ -672,7 +695,24 @@ public class MainActivity extends Activity {
                 dp(520), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
         homeHeroText = heroText;
 
-        // Minimal top-right brand pill
+        // Minimal top-right brand pill + About button
+        LinearLayout topRight = new LinearLayout(this);
+        topRight.setOrientation(LinearLayout.HORIZONTAL);
+        topRight.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView aboutBtn = new TextView(this);
+        aboutBtn.setText("About");
+        aboutBtn.setTextColor(Color.WHITE);
+        aboutBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        aboutBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        aboutBtn.setBackground(roundBg(Color.parseColor("#66000000"), Color.parseColor("#55FFFFFF"), 20));
+        aboutBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
+        aboutBtn.setOnClickListener(v -> showAboutDialog());
+        LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        abLp.rightMargin = dp(8);
+        topRight.addView(aboutBtn, abLp);
+
         LinearLayout brandPill = new LinearLayout(this);
         brandPill.setOrientation(LinearLayout.HORIZONTAL);
         brandPill.setGravity(Gravity.CENTER_VERTICAL);
@@ -691,14 +731,15 @@ public class MainActivity extends Activity {
         miniTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         miniTxt.setTypeface(Typeface.DEFAULT_BOLD);
         brandPill.addView(miniTxt);
+        topRight.addView(brandPill);
 
         FrameLayout.LayoutParams bpLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
         bpLp.topMargin = dp(28);
         bpLp.rightMargin = dp(32);
-        root.addView(brandPill, bpLp);
-        homeBrandPill = brandPill;
+        root.addView(topRight, bpLp);
+        homeTopRight = topRight;
 
         // Floating frosted-glass Apple TV-style dock with 3 tiles:
         // Import ISO | Play Movie | Library
@@ -969,25 +1010,7 @@ public class MainActivity extends Activity {
         "Penthouse Mouse"
     };
 
-    private static final String[] FAMILY_GUY_S1_DISC1_EPS = {
-        "Death Has a Shadow",
-        "I Never Met the Dead Man",
-        "Chitty Chitty Death Bang",
-        "Mind Over Murder",
-        "A Hero Sits Next Door",
-        "The Son Also Draws"
-    };
-
-    private boolean isFamilyGuyVol1Disc1() {
-        String id = UmdNative.getDiscId();
-        String title = UmdNative.getTitle();
-        return (id != null && id.contains("Family Guy Vol 1 Disc 1"))
-                || (title != null && title.contains("Family Guy Vol. 1 (Disc 1)"))
-                || (selectedDir != null && selectedDir.endsWith("FamilyGuyVol1Disc1"));
-    }
-
     private boolean hasSplitEpisodesTab() {
-        if (isFamilyGuyVol1Disc1()) return false;
         int n = UmdNative.getPlaylistCount();
         for (int i = 0; i < n; i++) {
             if (UmdNative.getPlaylistName(i).contains("_Ep")) return true;
@@ -1001,14 +1024,6 @@ public class MainActivity extends Activity {
         if (raw.equals("3_Main")) return "Play Full Feature";
         if (raw.equals("4_tokuten")) return "Bonus Feature (特典)";
         if (raw.equals("5_Still")) return "Still Gallery";
-        if (isFamilyGuyVol1Disc1() && raw.startsWith("Episode")) {
-            try {
-                int epNum = Integer.parseInt(raw.substring(7).trim());
-                if (epNum >= 1 && epNum <= FAMILY_GUY_S1_DISC1_EPS.length) {
-                    return FAMILY_GUY_S1_DISC1_EPS[epNum - 1];
-                }
-            } catch (NumberFormatException ignored) {}
-        }
         int ep = raw.indexOf("_Ep");
         if (ep >= 0) {
             String numStr = raw.substring(ep + 3);
@@ -1034,17 +1049,8 @@ public class MainActivity extends Activity {
         return code;
     }
 
-    private String audioCodeForDisplay(String entry, int audioIndex) {
-        int colon = entry.indexOf(':');
-        String code = (colon >= 0) ? entry.substring(colon + 1) : entry;
-        /* Family Guy Vol. 1 (Disc 1) English Track 3 is the episode commentary track. */
-        if (isFamilyGuyVol1Disc1() && audioIndex == 2 && "en".equals(code)) return "cm";
-        return code;
-    }
-
     private String langLabel(String code) {
         switch (code) {
-            case "cm": return "Commentary (CM)";
             case "cn":
             case "zh": return "Chinese (CN)";
             case "ja": return "Japanese (JA)";
@@ -1056,8 +1062,10 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String audioLangLabel(String entry, int audioIndex) {
-        return langLabel(audioCodeForDisplay(entry, audioIndex));
+    private String audioLangLabel(String entry) {
+        int colon = entry.indexOf(':');
+        String code = (colon >= 0) ? entry.substring(colon + 1) : entry;
+        return langLabel(code);
     }
 
     private int subIdOf(String entry) {
@@ -1085,7 +1093,6 @@ public class MainActivity extends Activity {
         it.putExtra("audioSubId", audioSubId);
         it.putExtra("subSubId", subSubId);
         it.putExtra("label", label);
-        it.putExtra("isFamilyGuyDisc1", isFamilyGuyVol1Disc1());
         startActivity(it);
     }
 
@@ -1186,10 +1193,8 @@ public class MainActivity extends Activity {
                 double start = UmdNative.getPlaylistStartSec(i);
                 double end = start + dur;
                 String disp = prettyPlName(raw);
-                String subLine = (isFamilyGuyVol1Disc1() && raw.startsWith("Episode"))
-                        ? ("Episode " + raw.substring(7).trim() + "  •  " + fmtTime(dur))
-                        : (UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur));
-                body.addView(makeRow(disp, subLine,
+                body.addView(makeRow(disp,
+                        UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur),
                         "▶ Play", v -> launchPlayback(ci, start, end, disp)));
             }
         } else if (activeTab == 1) {
@@ -1225,7 +1230,7 @@ public class MainActivity extends Activity {
             body.addView(makeSectionHeader("Audio Track (ATRAC3+)"));
             for (int i = 0; i < aud.length; i++) {
                 final int ai = i;
-                body.addView(makeChoiceRow("Track " + (i + 1) + ": " + audioLangLabel(aud[i], i),
+                body.addView(makeChoiceRow("Track " + (i + 1) + ": " + audioLangLabel(aud[i]),
                         selAudioIdx == i, v -> {
                             selAudioIdx = ai;
                             renderCurrentScreen();
