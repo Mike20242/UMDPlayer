@@ -66,6 +66,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private int audioSubId;
     private int subSubId;
     private String label;
+    private boolean forceWidescreen;
 
     private static final class SubItem {
         final Bitmap bitmap;
@@ -153,6 +154,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         audioSubId = getIntent().getIntExtra("audioSubId", 0);
         subSubId   = getIntent().getIntExtra("subSubId", -1);
         label      = getIntent().getStringExtra("label");
+        forceWidescreen = getIntent().getBooleanExtra("isWidescreen", false);
         if (label == null) label = "UMD Video";
 
         clipDurationSec = UmdNative.getClipDurationSec(clipIdx);
@@ -204,14 +206,19 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
         osdTop.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        boolean showAudioBtn = audioTracks.length > 1;
+        boolean showSubBtn = subTracks.length > 0;
+
         audioBtn = new Button(this);
         audioBtn.setAllCaps(false);
         audioBtn.setTextColor(Color.WHITE);
         audioBtn.setBackground(roundBg(Color.parseColor("#33FFFFFF"), 8));
         audioBtn.setOnClickListener(v -> cycleAudio());
+        audioBtn.setVisibility(showAudioBtn ? View.VISIBLE : View.GONE);
         osdTop.addView(audioBtn);
 
         View sp = new View(this);
+        sp.setVisibility((showAudioBtn && showSubBtn) ? View.VISIBLE : View.GONE);
         osdTop.addView(sp, new LinearLayout.LayoutParams(dp(8), 1));
 
         subBtn = new Button(this);
@@ -219,6 +226,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         subBtn.setTextColor(Color.WHITE);
         subBtn.setBackground(roundBg(Color.parseColor("#33FFFFFF"), 8));
         subBtn.setOnClickListener(v -> cycleSub());
+        subBtn.setVisibility(showSubBtn ? View.VISIBLE : View.GONE);
         osdTop.addView(subBtn);
         updateTrackButtons();
 
@@ -543,8 +551,19 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void adjustAspect(int videoW, int videoH) {
+        adjustAspect(videoW, videoH, 0, 0);
+    }
+
+    private void adjustAspect(int videoW, int videoH, int sarNum, int sarDen) {
         if (videoW <= 0 || videoH <= 0) return;
-        float dar = (videoW == 720 && videoH == 480) ? (4.0f / 3.0f) : ((float) videoW / videoH);
+        float dar;
+        if (sarNum > 0 && sarDen > 0) {
+            dar = ((float) videoW * sarNum) / ((float) videoH * sarDen);
+        } else if (videoW == 720 && videoH == 480) {
+            dar = forceWidescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
+        } else {
+            dar = (float) videoW / videoH;
+        }
         View parent = (View) surfaceView.getParent();
         if (parent == null || parent.getWidth() <= 0 || parent.getHeight() <= 0) return;
         float pw = parent.getWidth(), ph = parent.getHeight();
@@ -906,7 +925,15 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                         MediaFormat of = codec.getOutputFormat();
                         int w = of.getInteger(MediaFormat.KEY_WIDTH);
                         int h = of.getInteger(MediaFormat.KEY_HEIGHT);
-                        uiHandler.post(() -> adjustAspect(w, h));
+                        int sn = 0, sd = 0;
+                        try {
+                            if (of.containsKey("sar-width") && of.containsKey("sar-height")) {
+                                sn = of.getInteger("sar-width");
+                                sd = of.getInteger("sar-height");
+                            }
+                        } catch (Throwable ignored) {}
+                        final int fsn = sn, fsd = sd;
+                        uiHandler.post(() -> adjustAspect(w, h, fsn, fsd));
                         continue;
                     }
                     if (outIdx < 0) {

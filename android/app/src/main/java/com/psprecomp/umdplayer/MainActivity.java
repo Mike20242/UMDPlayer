@@ -1010,6 +1010,30 @@ public class MainActivity extends Activity {
         "Penthouse Mouse"
     };
 
+    private static final String[] HANNAH_MONTANA_BONUS_EPS = {
+        "Welcome to the Bungle",
+        "You Never Give Me My Money",
+        "He Ain't a Hottie, He's My Brother"
+    };
+
+    private boolean isHannahMontanaBonus() {
+        String id = UmdNative.getDiscId();
+        String title = UmdNative.getTitle();
+        return (id != null && id.contains("Hannah Montana"))
+                || (title != null && title.contains("Hannah Montana"))
+                || (selectedDir != null && selectedDir.endsWith("HannahMontana"));
+    }
+
+    private boolean hasAudioOrSubsTab() {
+        int n = UmdNative.getClipCount();
+        for (int i = 0; i < n; i++) {
+            String[] aud = UmdNative.getClipAudioTracks(i);
+            String[] sub = UmdNative.getClipSubTracks(i);
+            if (aud.length > 1 || sub.length > 0) return true;
+        }
+        return false;
+    }
+
     private boolean hasSplitEpisodesTab() {
         int n = UmdNative.getPlaylistCount();
         for (int i = 0; i < n; i++) {
@@ -1024,6 +1048,17 @@ public class MainActivity extends Activity {
         if (raw.equals("3_Main")) return "Play Full Feature";
         if (raw.equals("4_tokuten")) return "Bonus Feature (特典)";
         if (raw.equals("5_Still")) return "Still Gallery";
+        if (isHannahMontanaBonus()) {
+            if (raw.equals("Logo")) return "Hannah Montana: The Movie (Trailer)";
+            if (raw.startsWith("Episode")) {
+                try {
+                    int epNum = Integer.parseInt(raw.substring(7).trim());
+                    if (epNum >= 1 && epNum <= HANNAH_MONTANA_BONUS_EPS.length) {
+                        return HANNAH_MONTANA_BONUS_EPS[epNum - 1];
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+        }
         int ep = raw.indexOf("_Ep");
         if (ep >= 0) {
             String numStr = raw.substring(ep + 3);
@@ -1075,6 +1110,10 @@ public class MainActivity extends Activity {
     }
 
     private void launchPlayback(int clipIdx, double startSec, double endSec, String label) {
+        launchPlayback(clipIdx, startSec, endSec, label, false);
+    }
+
+    private void launchPlayback(int clipIdx, double startSec, double endSec, String label, boolean forceWidescreen) {
         String[] aud = UmdNative.getClipAudioTracks(clipIdx);
         String[] sub = UmdNative.getClipSubTracks(clipIdx);
         int audioSubId = -1;
@@ -1093,6 +1132,7 @@ public class MainActivity extends Activity {
         it.putExtra("audioSubId", audioSubId);
         it.putExtra("subSubId", subSubId);
         it.putExtra("label", label);
+        it.putExtra("isWidescreen", forceWidescreen);
         startActivity(it);
     }
 
@@ -1140,16 +1180,20 @@ public class MainActivity extends Activity {
         page.addView(hdr);
 
         boolean showEpisodes = hasSplitEpisodesTab();
+        boolean showAudioSubs = hasAudioOrSubsTab();
         if (!showEpisodes && activeTab == 1) activeTab = 0;
+        if (!showAudioSubs && activeTab == 2) activeTab = 0;
 
         List<String> tabNames = new ArrayList<>();
         List<Integer> tabIds = new ArrayList<>();
-        tabNames.add("Playlists");    tabIds.add(0);
+        tabNames.add("Playlists");        tabIds.add(0);
         if (showEpisodes) {
-            tabNames.add("Episodes"); tabIds.add(1);
+            tabNames.add("Episodes");     tabIds.add(1);
         }
-        tabNames.add("Audio & Subs"); tabIds.add(2);
-        tabNames.add("RCO Art");      tabIds.add(3);
+        if (showAudioSubs) {
+            tabNames.add("Audio & Subs"); tabIds.add(2);
+        }
+        tabNames.add("RCO Art");          tabIds.add(3);
 
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
@@ -1190,12 +1234,21 @@ public class MainActivity extends Activity {
                 if (ci < 0) continue;
                 double dur = UmdNative.getPlaylistDurationSec(i);
                 if (dur < 0.5) dur = UmdNative.getClipDurationSec(ci);
+                if (isHannahMontanaBonus() && raw.equals("Menu") && dur <= 2.0) continue;
                 double start = UmdNative.getPlaylistStartSec(i);
                 double end = start + dur;
                 String disp = prettyPlName(raw);
-                body.addView(makeRow(disp,
-                        UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur),
-                        "▶ Play", v -> launchPlayback(ci, start, end, disp)));
+                boolean wide = isHannahMontanaBonus() && raw.equals("Logo");
+                String subLine;
+                if (isHannahMontanaBonus() && raw.equals("Logo")) {
+                    subLine = "Theatrical Trailer  •  16:9  •  " + fmtTime(dur);
+                } else if (isHannahMontanaBonus() && raw.startsWith("Episode")) {
+                    subLine = "Episode " + raw.substring(7).trim() + "  •  " + fmtTime(dur);
+                } else {
+                    subLine = UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur);
+                }
+                body.addView(makeRow(disp, subLine,
+                        "▶ Play", v -> launchPlayback(ci, start, end, disp, wide)));
             }
         } else if (activeTab == 1) {
             int n = UmdNative.getPlaylistCount();
