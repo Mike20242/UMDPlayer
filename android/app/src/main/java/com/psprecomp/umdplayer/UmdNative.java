@@ -62,5 +62,16 @@ public final class UmdNative {
     public static native byte[]   nextPacket(long[] outMeta);
     public static native int      nextPacketDirect(java.nio.ByteBuffer directBuf, long[] outMeta);
 
+    /**
+     * Render one frame of the Rust PSP-inspired startup animation into a
+     * 480x272 ARGB_8888 Bitmap.
+     */
+    public static native void     renderSplashFrame(android.graphics.Bitmap dst, float timeSec);
+
+    /**
+     * Synthesize the Rust PSP-inspired stereo startup chime (interleaved S16 PCM L/R).
+     */
+    public static native short[]  synthSplashAudio(int numFrames, int sampleRate);
+
     private UmdNative() {}
 }

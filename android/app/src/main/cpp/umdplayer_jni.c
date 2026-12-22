@@ -16,8 +16,12 @@
 #include <libavutil/channel_layout.h>
 #include <libavutil/frame.h>
 
+#include <android/bitmap.h>
 #include <android/log.h>
 #include <jni.h>
+
+extern void umd_splash_render(uint8_t *out_rgba, size_t len, float time_sec);
+extern void umd_splash_synth_audio(int16_t *out_pcm, size_t num_frames, uint32_t sample_rate);
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -872,4 +876,51 @@ Java_com_psprecomp_umdplayer_UmdNative_nextPacketDirect(JNIEnv *env, jclass claz
     }
     (*env)->SetLongArrayRegion(env, outMeta, 0, 5, meta);
     return n;
+}
+
+/* ---- Rust PSP-inspired startup animation frame renderer ---------------- */
+
+JNIEXPORT void JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_renderSplashFrame(JNIEnv *env, jclass clazz,
+                                                         jobject bitmap, jfloat timeSec) {
+    (void)clazz;
+    if (!bitmap) return;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return;
+    if (info.width != 480 || info.height != 272) return;
+
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+        return;
+    }
+
+    size_t byte_len = (size_t)info.stride * (size_t)info.height;
+    if (info.stride == 480u * 4u) {
+        umd_splash_render((uint8_t *)pixels, byte_len, (float)timeSec);
+    }
+
+    AndroidBitmap_unlockPixels(env, bitmap);
+}
+
+JNIEXPORT jshortArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_synthSplashAudio(JNIEnv *env, jclass clazz,
+                                                        jint numFrames, jint sampleRate) {
+    (void)clazz;
+    if (numFrames <= 0 || numFrames > 480000 || sampleRate < 8000 || sampleRate > 96000) {
+        return NULL;
+    }
+    size_t nsamples = (size_t)numFrames * 2u;
+    int16_t *pcm = (int16_t *)malloc(nsamples * sizeof(int16_t));
+    if (!pcm) return NULL;
+
+    umd_splash_synth_audio(pcm, (size_t)numFrames, (uint32_t)sampleRate);
+
+    jshortArray arr = (*env)->NewShortArray(env, (jsize)nsamples);
+    if (arr) {
+        (*env)->SetShortArrayRegion(env, arr, 0, (jsize)nsamples, (const jshort *)pcm);
+    }
+    free(pcm);
+    return arr;
 }

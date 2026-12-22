@@ -78,7 +78,10 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static boolean splashPlayedThisProcess = false;
+
     private FrameLayout root;
+    private SplashView activeSplash = null;
     private View homeHeroText = null;
     private View homeTopRight = null;
     private View homeDock = null;
@@ -107,7 +110,26 @@ public class MainActivity extends Activity {
             scanLibraryAndAutoLoad();
         }
         renderCurrentScreen();
-        if (!hasStorageAccess()) {
+
+        boolean showSplash = (savedInstanceState == null && !splashPlayedThisProcess);
+        if (showSplash) {
+            splashPlayedThisProcess = true;
+            SplashView splash = new SplashView(this, () -> {
+                if (activeSplash != null) {
+                    root.removeView(activeSplash);
+                    activeSplash = null;
+                }
+                UiUtil.hideSystemBars(this);
+                if (!hasStorageAccess()) {
+                    promptStorageAccess();
+                }
+            });
+            activeSplash = splash;
+            splash.setElevation(dp(64));
+            splash.setTranslationZ(dp(64));
+            root.addView(splash, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else if (!hasStorageAccess()) {
             promptStorageAccess();
         }
     }
@@ -115,6 +137,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (activeSplash != null) return;
         if (!extracting.get() && currentScreen != Screen.DISC_MENU && hasStorageAccess()) {
             boolean wasLoaded = discLoaded;
             int prevCount = library.size();
@@ -146,6 +169,10 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (activeSplash != null) {
+            activeSplash.skip();
+            return;
+        }
         if (extracting.get()) {
             cancelExtract.set(true);
             return;
