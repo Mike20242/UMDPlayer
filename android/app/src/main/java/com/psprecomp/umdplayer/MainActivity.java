@@ -804,16 +804,19 @@ public class MainActivity extends Activity {
             String sndTag = hasSnd0 ? "  •  ♪" : "";
             if (isTomAndJerryVol1()) {
                 subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Episodes%s",
-                        UmdNative.getDiscId(), kindLabel, countSplitEpisodes(), sndTag));
+                        UmdNative.getDiscId().trim(), kindLabel, countSplitEpisodes(), sndTag));
+            } else if (isMilkyAndDuo()) {
+                subTv.setText(String.format(Locale.US, "%s  •  %s  •  2 Sides%s",
+                        UmdNative.getDiscId().trim(), kindLabel, sndTag));
             } else if (isSpongeBobVol1() || isHannahMontanaBonus()) {
                 subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Episodes%s",
-                        UmdNative.getDiscId(), kindLabel, countVisiblePlaylists(), sndTag));
+                        UmdNative.getDiscId().trim(), kindLabel, countVisiblePlaylists(), sndTag));
             } else if (isAudio) {
                 subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Tracks%s",
-                        UmdNative.getDiscId(), kindLabel, countVisiblePlaylists(), sndTag));
+                        UmdNative.getDiscId().trim(), kindLabel, countVisiblePlaylists(), sndTag));
             } else {
                 subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Playlists%s",
-                        UmdNative.getDiscId(), kindLabel, countVisiblePlaylists(), sndTag));
+                        UmdNative.getDiscId().trim(), kindLabel, countVisiblePlaylists(), sndTag));
             }
         } else {
             subTv.setText("Import a PSP UMD Video or UMD Music ISO to get started");
@@ -1288,6 +1291,14 @@ public class MainActivity extends Activity {
                 || (selectedDir != null && selectedDir.endsWith("Sponge_Bob"));
     }
 
+    private boolean isMilkyAndDuo() {
+        String id = UmdNative.getDiscId();
+        String title = UmdNative.getTitle();
+        return (id != null && id.trim().startsWith("FSCU-6002"))
+                || (title != null && title.contains("Milky & Duo"))
+                || (selectedDir != null && selectedDir.contains("FSCU-6002"));
+    }
+
     private boolean isHistoryOfBoA() {
         String id = UmdNative.getDiscId();
         String title = UmdNative.getTitle();
@@ -1707,18 +1718,28 @@ public class MainActivity extends Activity {
             if (raw.startsWith("Menu"))    return "Menu Loop";
             if (raw.startsWith("Logo"))    return "Opening Logo";
         }
+        if (isMilkyAndDuo()) {
+            switch (raw) {
+                case "2_Pre":      return "Opening / Warning";
+                case "3_Main1":    return "Side A (Milky)";
+                case "4_Special1": return "Side A — Special Movie";
+                case "5_Main2":    return "Side B (Duo)";
+                case "6_Special1": return "Side B — Special Movie";
+                default: break;
+            }
+        }
         if (isHistoryOfBoA()) {
             switch (raw) {
                 case "movie1":  return "Opening Logo";
-                case "movie2":  return "History of BoA — Part 1 (2000–2002)";
-                case "movie3":  return "History of BoA — Part 2 (2003–2005)";
-                case "movie4":  return "Highlight Clip 1";
-                case "movie5":  return "Highlight Clip 2";
-                case "movie6":  return "Highlight Clip 3";
-                case "movie7":  return "Highlight Clip 4";
-                case "movie8":  return "Highlight Clip 5";
-                case "movie9":  return "Special Feature 1";
-                case "movie10": return "Special Feature 2";
+                case "movie2":  return "Make Her Debut";
+                case "movie3":  return "Jumping into the World";
+                case "movie4":  return "ID Peace B (First Debut)";
+                case "movie5":  return "SARA";
+                case "movie6":  return "Listen to My Heart";
+                case "movie7":  return "Amazing Kiss";
+                case "movie8":  return "No. 1";
+                case "movie9":  return "Girls On Top";
+                case "movie10": return "My Name";
                 case "movie11": return "Menu Bumper";
                 case "movie12": return "Ending / Credits";
                 default: break;
@@ -1849,7 +1870,7 @@ public class MainActivity extends Activity {
         hdr.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView idBadge = new TextView(this);
-        idBadge.setText(UmdNative.getDiscId());
+        idBadge.setText(UmdNative.getDiscId().trim());
         idBadge.setTextColor(COL_ACCENT);
         idBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         idBadge.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1911,6 +1932,22 @@ public class MainActivity extends Activity {
         body.setPadding(dp(24), dp(4), dp(24), dp(24));
 
         if (activeTab == 0) {
+            if (isMilkyAndDuo()) {
+                addMilkyDuoSideSection(body, "Side A (Milky)", Color.parseColor("#FF5C9E"),
+                        "3_Main1", "4_Special1", 13);
+                addMilkyDuoSideSection(body, "Side B (Duo)", Color.parseColor("#38BDF8"),
+                        "5_Main2", "6_Special1", 15);
+            } else if (isHistoryOfBoA()) {
+                addBoASection(body, "Main", "Documentary & Story",
+                        Color.parseColor("#FACC15"),
+                        new String[]{"movie1", "movie2", "movie3", "movie12"});
+                addBoASection(body, "In-Story Music", "Music in the Story",
+                        Color.parseColor("#A855F7"),
+                        new String[]{"movie4", "movie5", "movie6", "movie7", "movie8"});
+                addBoASection(body, "Special Music Video", "Bonus MVs",
+                        Color.parseColor("#34D399"),
+                        new String[]{"movie9", "movie10"});
+            } else {
             int n = UmdNative.getPlaylistCount();
             for (int i = 0; i < n; i++) {
                 String raw = UmdNative.getPlaylistName(i);
@@ -1938,6 +1975,7 @@ public class MainActivity extends Activity {
                 }
                 body.addView(makeRow(disp, subLine,
                         "▶ Play", v -> launchPlayback(ci, start, end, disp, false)));
+            }
             }
         } else if (activeTab == 1) {
             int n = UmdNative.getPlaylistCount();
@@ -2037,6 +2075,218 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void addBoASection(LinearLayout parent, String title, String subtitle,
+                               int accentColor, String[] playlistNames) {
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = dp(12);
+        hlp.bottomMargin = dp(8);
+
+        View bar = new View(this);
+        bar.setBackground(roundBg(accentColor, 0, 4));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(4), dp(20));
+        blp.rightMargin = dp(10);
+        hdr.addView(bar, blp);
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(title);
+        titleTv.setTextColor(COL_TEXT);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        hdr.addView(titleTv);
+
+        TextView subPill = new TextView(this);
+        subPill.setText(subtitle);
+        subPill.setTextColor(Color.WHITE);
+        subPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        subPill.setTypeface(Typeface.DEFAULT_BOLD);
+        subPill.setBackground(roundBg(Color.parseColor("#33FFFFFF"), 0, 10));
+        subPill.setPadding(dp(8), dp(3), dp(8), dp(3));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.leftMargin = dp(10);
+        hdr.addView(subPill, slp);
+        parent.addView(hdr, hlp);
+
+        for (String plName : playlistNames) {
+            int pi = findPlaylistByName(plName);
+            if (pi < 0) continue;
+            int ci = UmdNative.getPlaylistClipIndex(pi);
+            if (ci < 0) continue;
+            double start = UmdNative.getPlaylistStartSec(pi);
+            double dur = UmdNative.getPlaylistDurationSec(pi);
+            if (dur < 0.5) dur = UmdNative.getClipDurationSec(ci);
+            double end = start + dur;
+            String disp = prettyPlName(plName);
+            String subLine = UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur);
+            parent.addView(makeMilkyDuoCell(disp, subLine, accentColor,
+                    false, v -> launchPlayback(ci, start, end, disp)));
+            View gap = new View(this);
+            parent.addView(gap, new LinearLayout.LayoutParams(1, dp(7)));
+        }
+    }
+
+    private int findPlaylistByName(String target) {
+        int n = UmdNative.getPlaylistCount();
+        for (int i = 0; i < n; i++) {
+            if (target.equals(UmdNative.getPlaylistName(i))) return i;
+        }
+        return -1;
+    }
+
+    private void addMilkyDuoSideSection(LinearLayout parent, String sideTitle, int accentColor,
+                                        String mainPlName, String specialPlName, int expectedChapters) {
+        int mainIdx = findPlaylistByName(mainPlName);
+        int specIdx = findPlaylistByName(specialPlName);
+
+        // Styled side header matching Milky (pink) / Duo (sky blue)
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = dp(12);
+        hlp.bottomMargin = dp(8);
+
+        View bar = new View(this);
+        bar.setBackground(roundBg(accentColor, 0, 4));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(4), dp(20));
+        blp.rightMargin = dp(10);
+        hdr.addView(bar, blp);
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(sideTitle);
+        titleTv.setTextColor(COL_TEXT);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        hdr.addView(titleTv);
+
+        TextView countTv = new TextView(this);
+        countTv.setText(String.format(Locale.US, "%d Chapters + Special Movie", expectedChapters));
+        countTv.setTextColor(Color.WHITE);
+        countTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        countTv.setTypeface(Typeface.DEFAULT_BOLD);
+        countTv.setBackground(roundBg(Color.parseColor("#33FFFFFF"), 0, 10));
+        countTv.setPadding(dp(8), dp(3), dp(8), dp(3));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = dp(10);
+        hdr.addView(countTv, clp);
+
+        hdr.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        if (mainIdx >= 0) {
+            final int mCi = UmdNative.getPlaylistClipIndex(mainIdx);
+            final double mStart = UmdNative.getPlaylistStartSec(mainIdx);
+            double mDur = UmdNative.getPlaylistDurationSec(mainIdx);
+            if (mDur < 0.5 && mCi >= 0) mDur = UmdNative.getClipDurationSec(mCi);
+            final double mEnd = mStart + mDur;
+
+            TextView playAllBtn = new TextView(this);
+            playAllBtn.setText("▶ Play Full " + (sideTitle.startsWith("Side A") ? "Side A" : "Side B"));
+            playAllBtn.setTextColor(Color.WHITE);
+            playAllBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            playAllBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            playAllBtn.setBackground(roundBg(accentColor, 0, 14));
+            playAllBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+            playAllBtn.setOnClickListener(v -> launchPlayback(mCi, mStart, mEnd, sideTitle));
+            hdr.addView(playAllBtn);
+        }
+
+        parent.addView(hdr, hlp);
+
+        // 2-column chapter grid (Chapters 1..N + Special Movie)
+        GridLayout grid = new GridLayout(this);
+        grid.setColumnCount(2);
+
+        if (mainIdx >= 0) {
+            int ci = UmdNative.getPlaylistClipIndex(mainIdx);
+            double plStart = UmdNative.getPlaylistStartSec(mainIdx);
+            double plDur = UmdNative.getPlaylistDurationSec(mainIdx);
+            if (plDur < 0.5 && ci >= 0) plDur = UmdNative.getClipDurationSec(ci);
+            double plEnd = plStart + plDur;
+
+            int markCount = UmdNative.getPlaylistMarkCount(mainIdx);
+            if (markCount > 0 && ci >= 0) {
+                for (int m = 0; m < markCount; m++) {
+                    final double chStart = UmdNative.getPlaylistMarkSec(mainIdx, m);
+                    final double chEnd = (m + 1 < markCount)
+                            ? UmdNative.getPlaylistMarkSec(mainIdx, m + 1)
+                            : plEnd;
+                    final String chLabel = "Chapter " + (m + 1);
+                    final String playTitle = sideTitle + " — " + chLabel;
+                    View cell = makeMilkyDuoCell(chLabel,
+                            fmtTime(Math.max(0.0, chEnd - chStart)),
+                            accentColor, false,
+                            v -> launchPlayback(ci, chStart, chEnd, playTitle));
+                    GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+                    glp.width = 0;
+                    glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+                    glp.setMargins(dp(4), dp(4), dp(4), dp(4));
+                    grid.addView(cell, glp);
+                }
+            }
+        }
+
+        if (specIdx >= 0) {
+            final int sCi = UmdNative.getPlaylistClipIndex(specIdx);
+            final double sStart = UmdNative.getPlaylistStartSec(specIdx);
+            double sDur = UmdNative.getPlaylistDurationSec(specIdx);
+            if (sDur < 0.5 && sCi >= 0) sDur = UmdNative.getClipDurationSec(sCi);
+            final double sEnd = sStart + sDur;
+            final String sTitle = sideTitle + " — Special Movie";
+            View specCell = makeMilkyDuoCell("Special Movie", fmtTime(sDur),
+                    accentColor, true,
+                    v -> launchPlayback(sCi, sStart, sEnd, sTitle));
+            GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+            glp.width = 0;
+            glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            glp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            grid.addView(specCell, glp);
+        }
+
+        parent.addView(grid);
+    }
+
+    private View makeMilkyDuoCell(String title, String subtitle, int accentColor,
+                                  boolean isSpecial, View.OnClickListener onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int fill = isSpecial ? Color.parseColor("#E6242C44") : COL_CARD;
+        int stroke = isSpecial ? accentColor : COL_BORDER;
+        row.setBackground(roundBg(fill, stroke, 12));
+        row.setPadding(dp(14), dp(11), dp(14), dp(11));
+        row.setOnClickListener(onClick);
+
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(isSpecial ? accentColor : COL_TEXT);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        left.addView(t);
+
+        TextView s = new TextView(this);
+        s.setText(subtitle);
+        s.setTextColor(COL_MUTED);
+        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        left.addView(s);
+        row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView act = new TextView(this);
+        act.setText("▶");
+        act.setTextColor(accentColor);
+        act.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        act.setTypeface(Typeface.DEFAULT_BOLD);
+        row.addView(act);
+        return row;
     }
 
     private View makeSectionHeader(String text) {

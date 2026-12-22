@@ -46,6 +46,9 @@ public final class UmdNative {
     public static native int      getPlaylistClipIndex(int index);
     public static native double   getPlaylistStartSec(int index);
     public static native double   getPlaylistDurationSec(int index);
+    public static native int      getPlaylistMarkCount(int index);
+    public static native double   getPlaylistMarkSec(int plIndex, int markIndex);
+    public static native String   getPlaylistMarkName(int plIndex, int markIndex);
 
     public static native boolean  openStream(int clipIdx, int audioSubId, int subSubId, double startSec);
     public static native void     closeStream();

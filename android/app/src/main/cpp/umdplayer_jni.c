@@ -595,6 +595,58 @@ Java_com_psprecomp_umdplayer_UmdNative_getPlaylistDurationSec(JNIEnv *env, jclas
     return d;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getPlaylistMarkCount(JNIEnv *env, jclass clazz, jint idx) {
+    (void)env; (void)clazz;
+    int c = 0;
+    pthread_mutex_lock(&g_mu);
+    if (g_disc_loaded && idx >= 0 && idx < g_disc.n_playlists)
+        c = g_disc.playlists[idx].n_marks;
+    pthread_mutex_unlock(&g_mu);
+    return c;
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getPlaylistMarkSec(JNIEnv *env, jclass clazz,
+                                                          jint plIdx, jint markIdx) {
+    (void)env; (void)clazz;
+    double s = 0.0;
+    pthread_mutex_lock(&g_mu);
+    if (g_disc_loaded && plIdx >= 0 && plIdx < g_disc.n_playlists) {
+        const umd_playlist *pl = &g_disc.playlists[plIdx];
+        if (markIdx >= 0 && markIdx < pl->n_marks) {
+            double base = 1.0;
+            if (pl->n_items > 0) {
+                int ci = pl->items[0].clip_index;
+                if (ci >= 0 && g_disc.clips[ci].n_ep > 0) {
+                    base = (double)g_disc.clips[ci].ep[0].pts_90k / 90000.0;
+                }
+            }
+            s = (double)pl->marks[markIdx].pts_90k / 90000.0 - base;
+            if (s < 0.0) s = 0.0;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return s;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getPlaylistMarkName(JNIEnv *env, jclass clazz,
+                                                           jint plIdx, jint markIdx) {
+    (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    const char *nm = "";
+    if (g_disc_loaded && plIdx >= 0 && plIdx < g_disc.n_playlists) {
+        const umd_playlist *pl = &g_disc.playlists[plIdx];
+        if (markIdx >= 0 && markIdx < pl->n_marks) {
+            nm = pl->marks[markIdx].name;
+        }
+    }
+    jstring r = (*env)->NewStringUTF(env, nm);
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
 /* ---- JNI: Playback & demux ----------------------------------------------- */
 
 JNIEXPORT jboolean JNICALL
