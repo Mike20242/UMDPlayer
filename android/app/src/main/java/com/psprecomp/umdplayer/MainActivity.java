@@ -12,6 +12,9 @@ import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -19,6 +22,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -70,11 +74,13 @@ public class MainActivity extends Activity {
         final String dirPath;
         final String title;
         final File   posterFile; // prefers PIC1.PNG, falls back to ICON0.PNG
-        DiscEntry(String catalogId, String dirPath, String title, File posterFile) {
+        final boolean isAudio;   // false = UMD_VIDEO, true = UMD_AUDIO (UMD Music)
+        DiscEntry(String catalogId, String dirPath, String title, File posterFile, boolean isAudio) {
             this.catalogId = catalogId;
             this.dirPath = dirPath;
             this.title = title;
             this.posterFile = posterFile;
+            this.isAudio = isAudio;
         }
     }
 
@@ -97,6 +103,27 @@ public class MainActivity extends Activity {
     private final AtomicBoolean extracting = new AtomicBoolean(false);
     private final AtomicBoolean cancelExtract = new AtomicBoolean(false);
     private boolean permDialogShown = false;
+
+    // Loopable SND0.AT3 background audio (e.g., SpongeBob SquarePants Vol. 1)
+    private final Object snd0Lock = new Object();
+    private AudioTrack snd0Track = null;
+    private String snd0LoadedDir = null;
+    private String snd0LoadingDir = null;
+    private short[] snd0CachedPcm = null;
+    private int snd0CachedSr = 44100;
+    private int snd0CachedFrames = 0;
+    private boolean snd0PausedByLifecycle = false;
+
+    // Rust-PSP easter egg fanfare state (10 taps on "UMDPlayer" badge)
+    private int brandTapCount = 0;
+    private long lastBrandTapMs = 0L;
+    private final Object fanfareLock = new Object();
+    private AudioTrack fanfareTrack = null;
+    private boolean easterEggAnimating = false;
+    private View activeBrandPill = null;
+    private TextView activeBrandText = null;
+    private int rainbowStep = 0;
+    private final Runnable restoreSnd0Vol = () -> setSnd0Volume(1.0f);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -122,6 +149,8 @@ public class MainActivity extends Activity {
                 UiUtil.hideSystemBars(this);
                 if (!hasStorageAccess()) {
                     promptStorageAccess();
+                } else {
+                    syncSnd0Loop();
                 }
             });
             activeSplash = splash;
@@ -129,8 +158,12 @@ public class MainActivity extends Activity {
             splash.setTranslationZ(dp(64));
             root.addView(splash, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        } else if (!hasStorageAccess()) {
-            promptStorageAccess();
+        } else {
+            if (!hasStorageAccess()) {
+                promptStorageAccess();
+            } else {
+                syncSnd0Loop();
+            }
         }
     }
 
@@ -138,6 +171,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (activeSplash != null) return;
+        snd0PausedByLifecycle = false;
         if (!extracting.get() && currentScreen != Screen.DISC_MENU && hasStorageAccess()) {
             boolean wasLoaded = discLoaded;
             int prevCount = library.size();
@@ -149,6 +183,15 @@ public class MainActivity extends Activity {
                 renderCurrentScreen();
             }
         }
+        syncSnd0Loop();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        snd0PausedByLifecycle = true;
+        pauseSnd0Loop();
+        stopFanfare();
     }
 
     @Override
@@ -161,6 +204,10 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         cancelExtract.set(true);
+        uiHandler.removeCallbacks(restoreSnd0Vol);
+        uiHandler.removeCallbacks(rainbowTick);
+        releaseSnd0Loop();
+        stopFanfare();
         if (isFinishing()) {
             UmdNative.closeDisc();
         }
@@ -275,6 +322,39 @@ public class MainActivity extends Activity {
         return fallback;
     }
 
+    /** Lightweight standalone PARAM.SFO uint32 reader (e.g. MUSIC_VIDEO flag). */
+    private int readSfoInt(File sfoFile, String targetKey, int fallback) {
+        if (!sfoFile.isFile() || sfoFile.length() < 0x14 || sfoFile.length() > 65536) {
+            return fallback;
+        }
+        try (FileInputStream fis = new FileInputStream(sfoFile)) {
+            byte[] d = new byte[(int) sfoFile.length()];
+            int got = fis.read(d);
+            if (got < 0x14) return fallback;
+            if (d[0] != 0 || d[1] != 'P' || d[2] != 'S' || d[3] != 'F') return fallback;
+            int keyOff = rd32le(d, 0x08);
+            int valOff = rd32le(d, 0x0C);
+            int count  = rd32le(d, 0x10);
+            if (count > 256) return fallback;
+            for (int i = 0; i < count; i++) {
+                int e = 0x14 + i * 16;
+                if (e + 16 > got) break;
+                int ko = rd16le(d, e);
+                int fmt = rd16le(d, e + 2);
+                int dlen = rd32le(d, e + 4);
+                int dof = rd32le(d, e + 12);
+                if (keyOff + ko >= got || valOff + dof + dlen > got) break;
+                int kend = keyOff + ko;
+                while (kend < got && d[kend] != 0) kend++;
+                String key = new String(d, keyOff + ko, kend - (keyOff + ko), StandardCharsets.US_ASCII);
+                if (targetKey.equals(key) && fmt == 0x0404 && dlen >= 4) {
+                    return rd32le(d, valOff + dof);
+                }
+            }
+        } catch (Exception ignored) {}
+        return fallback;
+    }
+
     private boolean deleteRecursive(File f) {
         if (f == null || !f.exists()) return true;
         if (f.isDirectory()) {
@@ -353,13 +433,21 @@ public class MainActivity extends Activity {
             for (File f : children) {
                 if (!f.isDirectory()) continue;
                 File umdDir = new File(f, "UMD_VIDEO");
-                File streamDir = new File(umdDir, "STREAM");
-                if (umdDir.isDirectory() && streamDir.isDirectory()) {
-                    String title = readSfoTitle(new File(umdDir, "PARAM.SFO"), f.getName());
+                boolean isAudio = false;
+                if (!new File(umdDir, "STREAM").isDirectory()) {
+                    umdDir = new File(f, "UMD_AUDIO");
+                    isAudio = true;
+                }
+                if (umdDir.isDirectory() && new File(umdDir, "STREAM").isDirectory()) {
+                    File sfoFile = new File(umdDir, "PARAM.SFO");
+                    String title = readSfoTitle(sfoFile, f.getName());
+                    if (!isAudio && readSfoInt(sfoFile, "MUSIC_VIDEO", 0) != 0) {
+                        isAudio = true;
+                    }
                     File pic1 = new File(umdDir, "PIC1.PNG");
                     File icon0 = new File(umdDir, "ICON0.PNG");
                     File poster = pic1.isFile() ? pic1 : (icon0.isFile() ? icon0 : null);
-                    library.add(new DiscEntry(f.getName(), f.getAbsolutePath(), title, poster));
+                    library.add(new DiscEntry(f.getName(), f.getAbsolutePath(), title, poster, isAudio));
                 }
             }
         }
@@ -401,7 +489,9 @@ public class MainActivity extends Activity {
     private void confirmDeleteDisc(DiscEntry entry) {
         new AlertDialog.Builder(this)
                 .setTitle("Delete \"" + entry.title + "\"?")
-                .setMessage("Permanently delete this imported UMD Video from /sdcard/UMDPlayer/" + entry.catalogId + "/?")
+                .setMessage("Permanently delete this imported "
+                        + (entry.isAudio ? "UMD Music" : "UMD Video")
+                        + " from /sdcard/UMDPlayer/" + entry.catalogId + "/?")
                 .setPositiveButton("Delete", (d, w) -> {
                     boolean wasActive = entry.dirPath.equals(selectedDir);
                     if (wasActive) {
@@ -419,6 +509,7 @@ public class MainActivity extends Activity {
                     if (library.isEmpty()) {
                         currentScreen = Screen.HOME;
                     }
+                    syncSnd0Loop();
                     renderCurrentScreen();
                 })
                 .setNegativeButton("Keep", null)
@@ -469,9 +560,9 @@ public class MainActivity extends Activity {
     private void showAboutDialog() {
         String msg =
                 "UMDPlayer v0.1.0-exp\n"
-                + "Experimental PSP UMD Video player for Android (arm64-v8a).\n\n"
+                + "Experimental PSP UMD Video & UMD Music player for Android (arm64-v8a).\n\n"
                 + "Functions:\n"
-                + "• Import & validate UMD Video ISOs (rejects non-video ISOs)\n"
+                + "• Import & validate UMD Video and UMD Music ISOs\n"
                 + "• Extract and remember discs in /sdcard/UMDPlayer/<catalog_id>/\n"
                 + "• Streaming-style Library with hold-to-delete\n"
                 + "• Hardware H.264 video (MediaCodec) & ATRAC3+ audio (AudioTrack)\n"
@@ -694,9 +785,11 @@ public class MainActivity extends Activity {
         heroText.setPadding(dp(36), dp(28), dp(36), 0);
 
         TextView titleTv = new TextView(this);
-        titleTv.setText(discLoaded ? UmdNative.getTitle() : "UMDPlayer");
+        String heroTitle = discLoaded ? UmdNative.getTitle() : "UMDPlayer";
+        titleTv.setText(heroTitle);
         titleTv.setTextColor(COL_TEXT);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, discLoaded ? 34 : 38);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP,
+                discLoaded ? (heroTitle.length() > 24 ? 29 : 34) : 38);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
         titleTv.setShadowLayer(dp(12), 0, dp(2), Color.parseColor("#CC000000"));
         titleTv.setMaxLines(2);
@@ -705,10 +798,25 @@ public class MainActivity extends Activity {
 
         TextView subTv = new TextView(this);
         if (discLoaded) {
-            subTv.setText(String.format(Locale.US, "%s  •  UMD Video  •  %d Playlists",
-                    UmdNative.getDiscId(), UmdNative.getPlaylistCount()));
+            boolean isAudio = UmdNative.isAudioDisc();
+            String kindLabel = isAudio ? "UMD Music" : "UMD Video";
+            boolean hasSnd0 = hasDiscSnd0(selectedDir);
+            String sndTag = hasSnd0 ? "  •  ♪" : "";
+            if (isTomAndJerryVol1()) {
+                subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Episodes%s",
+                        UmdNative.getDiscId(), kindLabel, countSplitEpisodes(), sndTag));
+            } else if (isSpongeBobVol1() || isHannahMontanaBonus()) {
+                subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Episodes%s",
+                        UmdNative.getDiscId(), kindLabel, countVisiblePlaylists(), sndTag));
+            } else if (isAudio) {
+                subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Tracks%s",
+                        UmdNative.getDiscId(), kindLabel, countVisiblePlaylists(), sndTag));
+            } else {
+                subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Playlists%s",
+                        UmdNative.getDiscId(), kindLabel, countVisiblePlaylists(), sndTag));
+            }
         } else {
-            subTv.setText("Import a PSP UMD Video ISO to get started");
+            subTv.setText("Import a PSP UMD Video or UMD Music ISO to get started");
         }
         subTv.setTextColor(Color.parseColor("#E6FFFFFF"));
         subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -719,13 +827,35 @@ public class MainActivity extends Activity {
         heroText.addView(subTv, slp);
 
         root.addView(heroText, new FrameLayout.LayoutParams(
-                dp(520), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
+                dp(450), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
         homeHeroText = heroText;
 
-        // Minimal top-right brand pill + About button
+        // Minimal top-right Disc Menu + About + UMDPlayer brand pill (10-tap easter egg!)
         LinearLayout topRight = new LinearLayout(this);
         topRight.setOrientation(LinearLayout.HORIZONTAL);
         topRight.setGravity(Gravity.CENTER_VERTICAL);
+
+        if (discLoaded) {
+            TextView menuBtn = new TextView(this);
+            String menuLabel = UmdNative.isAudioDisc() ? "Tracks"
+                    : (isTomAndJerryVol1() ? "Episodes" : "Disc Menu");
+            menuBtn.setText(menuLabel);
+            menuBtn.setTextColor(Color.WHITE);
+            menuBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            menuBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            menuBtn.setBackground(roundBg(Color.parseColor("#66000000"), Color.parseColor("#55FFFFFF"), 20));
+            menuBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
+            menuBtn.setOnClickListener(v -> {
+                discMenuReturn = Screen.HOME;
+                currentScreen = Screen.DISC_MENU;
+                activeTab = isTomAndJerryVol1() ? 1 : 0;
+                renderCurrentScreen();
+            });
+            LinearLayout.LayoutParams mnLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mnLp.rightMargin = dp(8);
+            topRight.addView(menuBtn, mnLp);
+        }
 
         TextView aboutBtn = new TextView(this);
         aboutBtn.setText("About");
@@ -745,6 +875,7 @@ public class MainActivity extends Activity {
         brandPill.setGravity(Gravity.CENTER_VERTICAL);
         brandPill.setBackground(roundBg(Color.parseColor("#55000000"), Color.parseColor("#44FFFFFF"), 20));
         brandPill.setPadding(dp(10), dp(6), dp(14), dp(6));
+        brandPill.setClickable(true);
 
         ImageView miniLogo = new ImageView(this);
         miniLogo.setImageResource(R.drawable.ic_launcher);
@@ -758,6 +889,9 @@ public class MainActivity extends Activity {
         miniTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         miniTxt.setTypeface(Typeface.DEFAULT_BOLD);
         brandPill.addView(miniTxt);
+        activeBrandPill = brandPill;
+        activeBrandText = miniTxt;
+        brandPill.setOnClickListener(v -> handleBrandPillTap());
         topRight.addView(brandPill);
 
         FrameLayout.LayoutParams bpLp = new FrameLayout.LayoutParams(
@@ -790,14 +924,10 @@ public class MainActivity extends Activity {
         t1Lp.rightMargin = gap;
         dock.addView(importTile, t1Lp);
 
-        View playTile = makeDockTile("Play Movie", R.drawable.ic_play_movie,
+        String playLabel = (hasDisc && UmdNative.isAudioDisc()) ? "Play Music" : "Play Movie";
+        View playTile = makeDockTile(playLabel, R.drawable.ic_play_movie,
                 Color.parseColor("#1E2430"), Color.parseColor("#0A0C10"),
-                hasDisc, v -> {
-                    discMenuReturn = Screen.HOME;
-                    currentScreen = Screen.DISC_MENU;
-                    activeTab = 0;
-                    renderCurrentScreen();
-                });
+                hasDisc, v -> launchPlayMovieSequence());
         LinearLayout.LayoutParams t2Lp = new LinearLayout.LayoutParams(tileW, tileH);
         t2Lp.rightMargin = gap;
         dock.addView(playTile, t2Lp);
@@ -819,11 +949,209 @@ public class MainActivity extends Activity {
         if (extracting.get()) setHomeChromeVisible(false);
     }
 
-    /* ---- Screen 2: Streaming-Service-Style Library ------------------------ */
+    /* ---- Screen 2: Streaming-Service-Style Categorized Library ------------ */
+
+    private View buildLibraryCard(DiscEntry entry) {
+        boolean isActive = entry.dirPath.equals(selectedDir);
+        int activeStroke = entry.isAudio ? Color.parseColor("#FFA855F7") : Color.parseColor("#FF56A6FF");
+        int activeBadgeBg = entry.isAudio ? Color.parseColor("#CC7E22CE") : Color.parseColor("#CC1D4ED8");
+
+        LinearLayout cardWrap = new LinearLayout(this);
+        cardWrap.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(dp(236), ViewGroup.LayoutParams.WRAP_CONTENT);
+        wlp.leftMargin = dp(6);
+        wlp.rightMargin = dp(10);
+        cardWrap.setLayoutParams(wlp);
+
+        // 16:9 poster box
+        FrameLayout poster = new FrameLayout(this);
+        poster.setBackground(roundBg(Color.parseColor("#1E2636"),
+                isActive ? activeStroke : Color.parseColor("#33FFFFFF"), 14));
+        clipRounded(poster, 14);
+        poster.setElevation(dp(8));
+
+        if (entry.posterFile != null && entry.posterFile.isFile()) {
+            Bitmap bm = BitmapFactory.decodeFile(entry.posterFile.getAbsolutePath());
+            if (bm != null) {
+                ImageView iv = new ImageView(this);
+                iv.setImageBitmap(bm);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                poster.addView(iv, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+        } else {
+            TextView ph = new TextView(this);
+            ph.setText(entry.isAudio ? "♪" : "UMD");
+            ph.setTextColor(entry.isAudio ? Color.parseColor("#C084FC") : COL_ACCENT);
+            ph.setTextSize(TypedValue.COMPLEX_UNIT_SP, entry.isAudio ? 34 : 24);
+            ph.setTypeface(Typeface.DEFAULT_BOLD);
+            poster.addView(ph, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        }
+
+        // Subtle bottom gradient inside poster for crisp badge readability
+        GradientDrawable pg = new GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                new int[]{ Color.parseColor("#B8000000"), Color.parseColor("#00000000") });
+        View pgv = new View(this);
+        pgv.setBackground(pg);
+        poster.addView(pgv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48), Gravity.BOTTOM));
+
+        // Catalog ID pill
+        TextView badge = new TextView(this);
+        badge.setText(isActive ? ("● " + entry.catalogId) : entry.catalogId);
+        badge.setTextColor(Color.WHITE);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setBackground(roundBg(isActive ? activeBadgeBg : Color.parseColor("#99000000"), 0, 10));
+        badge.setPadding(dp(8), dp(3), dp(8), dp(3));
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START);
+        blp.leftMargin = dp(8);
+        blp.bottomMargin = dp(8);
+        poster.addView(badge, blp);
+
+        cardWrap.addView(poster, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(132)));
+
+        TextView t = new TextView(this);
+        t.setText(entry.title);
+        t.setTextColor(COL_TEXT);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setSingleLine(true);
+        t.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(8);
+        cardWrap.addView(t, tlp);
+
+        TextView s = new TextView(this);
+        s.setText((entry.isAudio ? "UMD Music" : "UMD Video") + "  •  Hold to delete");
+        s.setTextColor(COL_MUTED);
+        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        cardWrap.addView(s);
+
+        cardWrap.setOnClickListener(v -> {
+            if (loadExtractedDisc(entry.dirPath)) {
+                currentScreen = Screen.HOME;
+                renderCurrentScreen();
+                syncSnd0Loop();
+            } else {
+                Toast.makeText(this, "Failed to open " + entry.catalogId, Toast.LENGTH_SHORT).show();
+            }
+        });
+        cardWrap.setOnLongClickListener(v -> {
+            confirmDeleteDisc(entry);
+            return true;
+        });
+
+        return cardWrap;
+    }
+
+    private void addLibrarySection(LinearLayout parent, String title, String subtitle,
+                                   int accentColor, List<DiscEntry> items, String emptyMsg) {
+        LinearLayout secHdr = new LinearLayout(this);
+        secHdr.setOrientation(LinearLayout.HORIZONTAL);
+        secHdr.setGravity(Gravity.CENTER_VERTICAL);
+        secHdr.setPadding(dp(28), dp(12), dp(28), dp(8));
+
+        View dot = new View(this);
+        dot.setBackground(roundBg(accentColor, 0, 4));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(4), dp(18));
+        dlp.rightMargin = dp(10);
+        secHdr.addView(dot, dlp);
+
+        TextView st = new TextView(this);
+        st.setText(title);
+        st.setTextColor(COL_TEXT);
+        st.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        st.setTypeface(Typeface.DEFAULT_BOLD);
+        secHdr.addView(st);
+
+        TextView countPill = new TextView(this);
+        countPill.setText(String.format(Locale.US, "%d %s",
+                items.size(), items.size() == 1 ? "Title" : "Titles"));
+        countPill.setTextColor(Color.WHITE);
+        countPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        countPill.setTypeface(Typeface.DEFAULT_BOLD);
+        countPill.setBackground(roundBg(Color.parseColor("#33FFFFFF"), 0, 10));
+        countPill.setPadding(dp(8), dp(3), dp(8), dp(3));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = dp(10);
+        secHdr.addView(countPill, clp);
+
+        TextView sub = new TextView(this);
+        sub.setText(subtitle);
+        sub.setTextColor(COL_MUTED);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        sub.setGravity(Gravity.END);
+        secHdr.addView(sub, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        parent.addView(secHdr);
+
+        if (items.isEmpty()) {
+            LinearLayout empty = new LinearLayout(this);
+            empty.setOrientation(LinearLayout.HORIZONTAL);
+            empty.setGravity(Gravity.CENTER_VERTICAL);
+            empty.setBackground(roundBg(Color.parseColor("#551A2232"), Color.parseColor("#2AFFFFFF"), 14));
+            empty.setPadding(dp(18), dp(20), dp(18), dp(20));
+            empty.setOnClickListener(v -> pickIso());
+
+            TextView icon = new TextView(this);
+            icon.setText(title.contains("Music") ? "♪" : "▶");
+            icon.setTextColor(accentColor);
+            icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+            icon.setTypeface(Typeface.DEFAULT_BOLD);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ilp.rightMargin = dp(12);
+            empty.addView(icon, ilp);
+
+            TextView msg = new TextView(this);
+            msg.setText(emptyMsg);
+            msg.setTextColor(COL_MUTED);
+            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            empty.addView(msg, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            elp.leftMargin = dp(28);
+            elp.rightMargin = dp(28);
+            elp.bottomMargin = dp(10);
+            parent.addView(empty, elp);
+            return;
+        }
+
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        hsv.setPadding(dp(22), 0, dp(22), dp(8));
+        hsv.setClipToPadding(false);
+
+        LinearLayout shelf = new LinearLayout(this);
+        shelf.setOrientation(LinearLayout.HORIZONTAL);
+        shelf.setGravity(Gravity.CENTER_VERTICAL);
+        for (DiscEntry entry : items) {
+            shelf.addView(buildLibraryCard(entry));
+        }
+        hsv.addView(shelf);
+        parent.addView(hsv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
 
     private void renderLibraryScreen() {
         root.removeAllViews();
         addHeroBackdrop(true);
+
+        List<DiscEntry> videos = new ArrayList<>();
+        List<DiscEntry> music = new ArrayList<>();
+        for (DiscEntry e : library) {
+            if (e.isAudio) music.add(e);
+            else videos.add(e);
+        }
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -832,7 +1160,7 @@ public class MainActivity extends Activity {
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.setPadding(dp(28), dp(18), dp(28), dp(12));
+        hdr.setPadding(dp(28), dp(14), dp(28), dp(8));
 
         Button homeBtn = new Button(this);
         homeBtn.setText("← Home");
@@ -860,8 +1188,8 @@ public class MainActivity extends Activity {
         titleCol.addView(hTitle);
 
         TextView hSub = new TextView(this);
-        hSub.setText(String.format(Locale.US, "%d %s  •  Tap to open  •  Hold to delete",
-                library.size(), library.size() == 1 ? "Title" : "Titles"));
+        hSub.setText(String.format(Locale.US, "%d Video  •  %d Music  •  Tap to select  •  Hold to delete",
+                videos.size(), music.size()));
         hSub.setTextColor(COL_MUTED);
         hSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         titleCol.addView(hSub);
@@ -880,130 +1208,22 @@ public class MainActivity extends Activity {
 
         page.addView(hdr);
 
-        // Shelf label
-        TextView shelfTitle = new TextView(this);
-        shelfTitle.setText("My UMD Videos");
-        shelfTitle.setTextColor(Color.parseColor("#DCE4F2"));
-        shelfTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        shelfTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stLp.leftMargin = dp(28);
-        stLp.topMargin = dp(6);
-        stLp.bottomMargin = dp(10);
-        page.addView(shelfTitle, stLp);
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        LinearLayout sections = new LinearLayout(this);
+        sections.setOrientation(LinearLayout.VERTICAL);
+        sections.setPadding(0, dp(2), 0, dp(22));
 
-        // Modern horizontal streaming poster shelf
-        HorizontalScrollView hsv = new HorizontalScrollView(this);
-        hsv.setHorizontalScrollBarEnabled(false);
-        hsv.setPadding(dp(24), 0, dp(24), dp(24));
-        hsv.setClipToPadding(false);
+        addLibrarySection(sections, "UMD Video", "Movies & TV discs",
+                Color.parseColor("#3B8BFF"), videos,
+                "No UMD Video ISOs imported yet. Tap here or + Import ISO to add one.");
 
-        LinearLayout shelf = new LinearLayout(this);
-        shelf.setOrientation(LinearLayout.HORIZONTAL);
-        shelf.setGravity(Gravity.CENTER_VERTICAL);
+        addLibrarySection(sections, "UMD Music", "Korean & Japanese UMD Music discs",
+                Color.parseColor("#A855F7"), music,
+                "No UMD Music ISOs imported yet. Tap here or + Import ISO to add one.");
 
-        for (DiscEntry entry : library) {
-            boolean isActive = entry.dirPath.equals(selectedDir);
-
-            LinearLayout cardWrap = new LinearLayout(this);
-            cardWrap.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(dp(264), ViewGroup.LayoutParams.WRAP_CONTENT);
-            wlp.leftMargin = dp(8);
-            wlp.rightMargin = dp(8);
-            cardWrap.setLayoutParams(wlp);
-
-            // 16:9 poster box
-            FrameLayout poster = new FrameLayout(this);
-            poster.setBackground(roundBg(Color.parseColor("#1E2636"),
-                    isActive ? Color.parseColor("#FF56A6FF") : Color.parseColor("#33FFFFFF"), 14));
-            clipRounded(poster, 14);
-            poster.setElevation(dp(8));
-
-            if (entry.posterFile != null && entry.posterFile.isFile()) {
-                Bitmap bm = BitmapFactory.decodeFile(entry.posterFile.getAbsolutePath());
-                if (bm != null) {
-                    ImageView iv = new ImageView(this);
-                    iv.setImageBitmap(bm);
-                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                    poster.addView(iv, new FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                }
-            } else {
-                TextView ph = new TextView(this);
-                ph.setText("UMD");
-                ph.setTextColor(COL_ACCENT);
-                ph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-                ph.setTypeface(Typeface.DEFAULT_BOLD);
-                poster.addView(ph, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-            }
-
-            // Subtle bottom gradient inside poster for crisp badge readability
-            GradientDrawable pg = new GradientDrawable(
-                    GradientDrawable.Orientation.BOTTOM_TOP,
-                    new int[]{ Color.parseColor("#B0000000"), Color.parseColor("#00000000") });
-            View pgv = new View(this);
-            pgv.setBackground(pg);
-            poster.addView(pgv, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(52), Gravity.BOTTOM));
-
-            // Catalog ID pill
-            TextView badge = new TextView(this);
-            badge.setText(isActive ? ("● " + entry.catalogId) : entry.catalogId);
-            badge.setTextColor(Color.WHITE);
-            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-            badge.setTypeface(Typeface.DEFAULT_BOLD);
-            badge.setBackground(roundBg(Color.parseColor(isActive ? "#CC1D4ED8" : "#99000000"), 0, 10));
-            badge.setPadding(dp(8), dp(3), dp(8), dp(3));
-            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.BOTTOM | Gravity.START);
-            blp.leftMargin = dp(10);
-            blp.bottomMargin = dp(8);
-            poster.addView(badge, blp);
-
-            cardWrap.addView(poster, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(148)));
-
-            TextView t = new TextView(this);
-            t.setText(entry.title);
-            t.setTextColor(COL_TEXT);
-            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            t.setTypeface(Typeface.DEFAULT_BOLD);
-            t.setSingleLine(true);
-            t.setEllipsize(TextUtils.TruncateAt.END);
-            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            tlp.topMargin = dp(9);
-            cardWrap.addView(t, tlp);
-
-            TextView s = new TextView(this);
-            s.setText("UMD Video  •  Hold to delete");
-            s.setTextColor(COL_MUTED);
-            s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            cardWrap.addView(s);
-
-            cardWrap.setOnClickListener(v -> {
-                if (loadExtractedDisc(entry.dirPath)) {
-                    discMenuReturn = Screen.LIBRARY;
-                    currentScreen = Screen.DISC_MENU;
-                    activeTab = 0;
-                    renderCurrentScreen();
-                } else {
-                    Toast.makeText(this, "Failed to open " + entry.catalogId, Toast.LENGTH_SHORT).show();
-                }
-            });
-            cardWrap.setOnLongClickListener(v -> {
-                confirmDeleteDisc(entry);
-                return true;
-            });
-
-            shelf.addView(cardWrap);
-        }
-
-        hsv.addView(shelf);
-        page.addView(hsv, new LinearLayout.LayoutParams(
+        sv.addView(sections);
+        page.addView(sv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         root.addView(page, new FrameLayout.LayoutParams(
@@ -1043,12 +1263,410 @@ public class MainActivity extends Activity {
         "He Ain't a Hottie, He's My Brother"
     };
 
+    private static final String[] SPONGEBOB_VOL1_EPS = {
+        "Reef Blower",
+        "Tea at the Treedome",
+        "Bubblestand",
+        "Ripped Pants",
+        "Jellyfishing",
+        "Plankton!",
+        "Naughty Nautical Neighbors",
+        "Boating School",
+        "Pizza Delivery",
+        "Home Sweet Pineapple"
+    };
+
+    private boolean isTomAndJerryVol1() {
+        return "NFPA-64829".equals(UmdNative.getDiscId());
+    }
+
+    private boolean isSpongeBobVol1() {
+        String id = UmdNative.getDiscId();
+        String title = UmdNative.getTitle();
+        return "Sponge_Bob".equals(id)
+                || (title != null && title.contains("SpongeBob"))
+                || (selectedDir != null && selectedDir.endsWith("Sponge_Bob"));
+    }
+
+    private boolean isHistoryOfBoA() {
+        String id = UmdNative.getDiscId();
+        String title = UmdNative.getTitle();
+        return "UMKA-10003".equals(id)
+                || (title != null && title.contains("History of BoA"))
+                || (selectedDir != null && selectedDir.endsWith("UMKA-10003"));
+    }
+
     private boolean isHannahMontanaBonus() {
         String id = UmdNative.getDiscId();
         String title = UmdNative.getTitle();
         return (id != null && id.contains("Hannah Montana"))
                 || (title != null && title.contains("Hannah Montana"))
                 || (selectedDir != null && selectedDir.endsWith("HannahMontana"));
+    }
+
+    private File getDiscSnd0File(String dirPath) {
+        if (dirPath == null) return null;
+        File v = new File(dirPath, "UMD_VIDEO/SND0.AT3");
+        if (v.isFile() && v.length() > 44) return v;
+        File a = new File(dirPath, "UMD_AUDIO/SND0.AT3");
+        if (a.isFile() && a.length() > 44) return a;
+        return null;
+    }
+
+    private boolean hasDiscSnd0(String dirPath) {
+        return getDiscSnd0File(dirPath) != null;
+    }
+
+    private int countSplitEpisodes() {
+        int n = UmdNative.getPlaylistCount();
+        int c = 0;
+        for (int i = 0; i < n; i++) {
+            if (UmdNative.getPlaylistName(i).contains("_Ep")) c++;
+        }
+        return c;
+    }
+
+    private int countVisiblePlaylists() {
+        int n = UmdNative.getPlaylistCount();
+        int c = 0;
+        for (int i = 0; i < n; i++) {
+            String raw = UmdNative.getPlaylistName(i);
+            if (raw.contains("_Ep") || raw.equals("1_Blk")) continue;
+            if (isTomAndJerryVol1() && raw.equals("5_Still")) continue;
+            if (isSpongeBobVol1() && (raw.startsWith("Credits") || raw.startsWith("Menu") || raw.startsWith("Logo"))) continue;
+            if (isHannahMontanaBonus() && raw.equals("Logo")) continue;
+            if (isHistoryOfBoA() && (raw.equals("movie4") || raw.equals("movie5") || raw.equals("movie6")
+                    || raw.equals("movie7") || raw.equals("movie8") || raw.equals("movie11"))) continue;
+            int ci = UmdNative.getPlaylistClipIndex(i);
+            if (ci < 0) continue;
+            double dur = UmdNative.getPlaylistDurationSec(i);
+            if (dur < 0.5) dur = UmdNative.getClipDurationSec(ci);
+            if (isHannahMontanaBonus() && raw.equals("Menu") && dur <= 2.0) continue;
+            c++;
+        }
+        return c;
+    }
+
+    /* ---- Loopable SND0.AT3 background audio ------------------------------- */
+
+    private void syncSnd0Loop() {
+        if (activeSplash != null || snd0PausedByLifecycle) return;
+        if (!discLoaded || !hasDiscSnd0(selectedDir)) {
+            releaseSnd0Loop();
+            return;
+        }
+        final String targetDir = selectedDir;
+        synchronized (snd0Lock) {
+            if (targetDir.equals(snd0LoadedDir) && snd0Track != null) {
+                try {
+                    snd0Track.setVolume(1.0f);
+                    if (snd0Track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                        snd0Track.play();
+                    }
+                } catch (Throwable ignored) {}
+                return;
+            }
+            if (targetDir.equals(snd0LoadingDir)) return;
+            snd0LoadingDir = targetDir;
+        }
+
+        releaseSnd0TrackOnly();
+        File sndFile = getDiscSnd0File(targetDir);
+        if (sndFile == null) {
+            synchronized (snd0Lock) {
+                if (targetDir.equals(snd0LoadingDir)) snd0LoadingDir = null;
+            }
+            return;
+        }
+        final String sndPath = sndFile.getAbsolutePath();
+        new Thread(() -> {
+            int[] meta = new int[3];
+            short[] pcm;
+            try {
+                pcm = UmdNative.decodeSnd0At3(sndPath, meta);
+            } catch (Throwable t) {
+                synchronized (snd0Lock) {
+                    if (targetDir.equals(snd0LoadingDir)) snd0LoadingDir = null;
+                }
+                return;
+            }
+            if (pcm == null || pcm.length == 0 || meta[0] <= 0 || meta[2] <= 0) {
+                synchronized (snd0Lock) {
+                    if (targetDir.equals(snd0LoadingDir)) snd0LoadingDir = null;
+                }
+                return;
+            }
+
+            synchronized (snd0Lock) {
+                if (!targetDir.equals(selectedDir) || snd0PausedByLifecycle || activeSplash != null) {
+                    if (targetDir.equals(snd0LoadingDir)) snd0LoadingDir = null;
+                    return;
+                }
+                snd0LoadedDir = targetDir;
+                snd0LoadingDir = null;
+                snd0CachedPcm = pcm;
+                snd0CachedSr = meta[0];
+                snd0CachedFrames = meta[2];
+                createAndStartSnd0TrackLocked();
+            }
+        }, "UMDSnd0Decode").start();
+    }
+
+    private void createAndStartSnd0TrackLocked() {
+        if (snd0CachedPcm == null || snd0CachedFrames <= 0) return;
+        try {
+            int byteSize = snd0CachedPcm.length * 2;
+            AudioTrack track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(snd0CachedSr)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build())
+                    .setBufferSizeInBytes(byteSize)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build();
+            int written = track.write(snd0CachedPcm, 0, snd0CachedPcm.length);
+            if (written <= 0) {
+                track.release();
+                return;
+            }
+            track.setLoopPoints(0, snd0CachedFrames, -1);
+            track.setVolume(1.0f);
+            track.play();
+            snd0Track = track;
+        } catch (Throwable t) {
+            snd0Track = null;
+        }
+    }
+
+    private void setSnd0Volume(float vol) {
+        synchronized (snd0Lock) {
+            if (snd0Track != null) {
+                try { snd0Track.setVolume(Math.max(0f, Math.min(1f, vol))); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private void pauseSnd0Loop() {
+        synchronized (snd0Lock) {
+            if (snd0Track != null) {
+                try { snd0Track.pause(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private void releaseSnd0TrackOnly() {
+        AudioTrack old;
+        synchronized (snd0Lock) {
+            old = snd0Track;
+            snd0Track = null;
+        }
+        if (old != null) {
+            try { old.stop(); } catch (Throwable ignored) {}
+            try { old.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void releaseSnd0Loop() {
+        AudioTrack old;
+        synchronized (snd0Lock) {
+            old = snd0Track;
+            snd0Track = null;
+            snd0LoadedDir = null;
+            snd0LoadingDir = null;
+            snd0CachedPcm = null;
+            snd0CachedFrames = 0;
+        }
+        if (old != null) {
+            try { old.stop(); } catch (Throwable ignored) {}
+            try { old.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /* ---- 10-tap Rust-PSP Easter Egg Fanfare ------------------------------- */
+
+    private void handleBrandPillTap() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastBrandTapMs > 4000L) {
+            brandTapCount = 0;
+        }
+        lastBrandTapMs = now;
+        brandTapCount++;
+
+        // Tiny tactile scale pop on every tap
+        if (activeBrandPill != null) {
+            activeBrandPill.animate().cancel();
+            activeBrandPill.setScaleX(0.92f);
+            activeBrandPill.setScaleY(0.92f);
+            activeBrandPill.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+        }
+
+        if (brandTapCount >= 10) {
+            brandTapCount = 0;
+            triggerEasterEggFanfare();
+        }
+    }
+
+    private final Runnable rainbowTick = new Runnable() {
+        @Override public void run() {
+            if (!easterEggAnimating || activeBrandPill == null || activeBrandText == null) return;
+            int col = UmdNative.getEasterEggColor(rainbowStep & 0xFF);
+            activeBrandPill.setBackground(roundBg(Color.parseColor("#88000000"), col, 20));
+            activeBrandText.setTextColor(col);
+            rainbowStep += 14;
+            if (rainbowStep < 320) {
+                uiHandler.postDelayed(this, 45);
+            } else {
+                easterEggAnimating = false;
+                activeBrandPill.setBackground(roundBg(Color.parseColor("#55000000"), Color.parseColor("#44FFFFFF"), 20));
+                activeBrandText.setTextColor(Color.WHITE);
+            }
+        }
+    };
+
+    private void triggerEasterEggFanfare() {
+        Toast.makeText(this, "Fanfare unlocked!", Toast.LENGTH_SHORT).show();
+        easterEggAnimating = true;
+        rainbowStep = 0;
+        uiHandler.removeCallbacks(rainbowTick);
+        uiHandler.post(rainbowTick);
+
+        if (activeBrandPill != null) {
+            activeBrandPill.animate().scaleX(1.12f).scaleY(1.12f).setDuration(180)
+                    .withEndAction(() -> {
+                        if (activeBrandPill != null) {
+                            activeBrandPill.animate().scaleX(1f).scaleY(1f).setDuration(220).start();
+                        }
+                    }).start();
+        }
+
+        // Temporarily duck SND0.AT3 so the fanfare shines clearly
+        setSnd0Volume(0.18f);
+        uiHandler.removeCallbacks(restoreSnd0Vol);
+        uiHandler.postDelayed(restoreSnd0Vol, 2350L);
+
+        stopFanfare();
+        new Thread(() -> {
+            final int sr = 48000;
+            final int frames = (int) (sr * 2.20f);
+            short[] pcm;
+            try {
+                pcm = UmdNative.synthEasterEggFanfare(frames, sr);
+            } catch (Throwable ignored) {
+                return;
+            }
+            if (pcm == null || pcm.length == 0) return;
+
+            AudioTrack track = null;
+            try {
+                track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sr)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                .build())
+                        .setBufferSizeInBytes(pcm.length * 2)
+                        .setTransferMode(AudioTrack.MODE_STATIC)
+                        .build();
+                if (track.write(pcm, 0, pcm.length) <= 0) {
+                    track.release();
+                    return;
+                }
+                synchronized (fanfareLock) {
+                    fanfareTrack = track;
+                    track.play();
+                }
+            } catch (Throwable ignored) {
+                if (track != null) {
+                    try { track.release(); } catch (Throwable ignored2) {}
+                }
+            }
+        }, "UMDEasterEgg").start();
+    }
+
+    private void stopFanfare() {
+        AudioTrack old;
+        synchronized (fanfareLock) {
+            old = fanfareTrack;
+            fanfareTrack = null;
+        }
+        if (old != null) {
+            try { old.stop(); } catch (Throwable ignored) {}
+            try { old.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /* ---- Sequential "Play Movie" launcher --------------------------------- */
+
+    private void launchPlayMovieSequence() {
+        if (!discLoaded) return;
+        int n = UmdNative.getPlaylistCount();
+
+        List<Integer> clips = new ArrayList<>();
+        List<Double> starts = new ArrayList<>();
+        List<Double> ends = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        List<Boolean> wides = new ArrayList<>();
+
+        for (int i = 0; i < n; i++) {
+            String raw = UmdNative.getPlaylistName(i);
+            if (raw.contains("_Ep") || raw.equals("1_Blk")) continue;
+            if (isTomAndJerryVol1() && raw.equals("5_Still")) continue;
+            if (isSpongeBobVol1() && (raw.startsWith("Credits") || raw.startsWith("Menu") || raw.startsWith("Logo"))) continue;
+            if (isHannahMontanaBonus() && raw.equals("Logo")) continue;
+            if (isHistoryOfBoA() && (raw.equals("movie4") || raw.equals("movie5") || raw.equals("movie6")
+                    || raw.equals("movie7") || raw.equals("movie8") || raw.equals("movie11"))) continue;
+            int ci = UmdNative.getPlaylistClipIndex(i);
+            if (ci < 0) continue;
+            double dur = UmdNative.getPlaylistDurationSec(i);
+            if (dur < 0.5) dur = UmdNative.getClipDurationSec(ci);
+            if (isHannahMontanaBonus() && raw.equals("Menu") && dur <= 2.0) continue;
+            double st = UmdNative.getPlaylistStartSec(i);
+            clips.add(ci); starts.add(st); ends.add(st + dur);
+            labels.add(prettyPlName(raw)); wides.add(false);
+        }
+
+        if (clips.isEmpty()) {
+            int mc = UmdNative.getMainClipIndex();
+            if (mc >= 0) {
+                launchPlayback(mc, 0.0, UmdNative.getClipDurationSec(mc), UmdNative.getTitle());
+            }
+            return;
+        }
+
+        int sz = clips.size();
+        int[] cArr = new int[sz];
+        double[] sArr = new double[sz];
+        double[] eArr = new double[sz];
+        String[] lArr = new String[sz];
+        boolean[] wArr = new boolean[sz];
+        for (int i = 0; i < sz; i++) {
+            cArr[i] = clips.get(i);
+            sArr[i] = starts.get(i);
+            eArr[i] = ends.get(i);
+            lArr[i] = labels.get(i);
+            wArr[i] = wides.get(i);
+        }
+
+        pauseSnd0Loop();
+        Intent it = new Intent(this, PlayerActivity.class);
+        it.putExtra("seqClipIdx", cArr);
+        it.putExtra("seqStartSec", sArr);
+        it.putExtra("seqEndSec", eArr);
+        it.putExtra("seqLabels", lArr);
+        it.putExtra("seqWidescreen", wArr);
+        it.putExtra("seqPos", 0);
+        it.putExtra("prefAudioIdx", selAudioIdx);
+        it.putExtra("prefSubIdx", selSubIdx);
+        startActivity(it);
     }
 
     private boolean hasAudioOrSubsTab() {
@@ -1075,6 +1693,37 @@ public class MainActivity extends Activity {
         if (raw.equals("3_Main")) return "Play Full Feature";
         if (raw.equals("4_tokuten")) return "Bonus Feature (特典)";
         if (raw.equals("5_Still")) return "Still Gallery";
+        if (isSpongeBobVol1()) {
+            if (raw.startsWith("Feature")) {
+                try {
+                    int epNum = Integer.parseInt(raw.substring(7).trim());
+                    if (epNum >= 1 && epNum <= SPONGEBOB_VOL1_EPS.length) {
+                        return SPONGEBOB_VOL1_EPS[epNum - 1];
+                    }
+                } catch (NumberFormatException ignored) {}
+                return "Episode " + raw.substring(7).trim();
+            }
+            if (raw.startsWith("Credits")) return "Credits";
+            if (raw.startsWith("Menu"))    return "Menu Loop";
+            if (raw.startsWith("Logo"))    return "Opening Logo";
+        }
+        if (isHistoryOfBoA()) {
+            switch (raw) {
+                case "movie1":  return "Opening Logo";
+                case "movie2":  return "History of BoA — Part 1 (2000–2002)";
+                case "movie3":  return "History of BoA — Part 2 (2003–2005)";
+                case "movie4":  return "Highlight Clip 1";
+                case "movie5":  return "Highlight Clip 2";
+                case "movie6":  return "Highlight Clip 3";
+                case "movie7":  return "Highlight Clip 4";
+                case "movie8":  return "Highlight Clip 5";
+                case "movie9":  return "Special Feature 1";
+                case "movie10": return "Special Feature 2";
+                case "movie11": return "Menu Bumper";
+                case "movie12": return "Ending / Credits";
+                default: break;
+            }
+        }
         if (isHannahMontanaBonus()) {
             if (raw.equals("Logo")) return "Hannah Montana: The Movie (Trailer)";
             if (raw.startsWith("Episode")) {
@@ -1116,6 +1765,7 @@ public class MainActivity extends Activity {
             case "cn":
             case "zh": return "Chinese (CN)";
             case "ja": return "Japanese (JA)";
+            case "ko": return "Korean (KO)";
             case "en": return "English (EN)";
             case "fr": return "French (FR)";
             case "de": return "German (DE)";
@@ -1206,14 +1856,22 @@ public class MainActivity extends Activity {
         hdr.addView(idBadge);
         page.addView(hdr);
 
+        boolean showPlaylists = !isTomAndJerryVol1();
         boolean showEpisodes = hasSplitEpisodesTab();
         boolean showAudioSubs = hasAudioOrSubsTab();
-        if (!showEpisodes && activeTab == 1) activeTab = 0;
-        if (!showAudioSubs && activeTab == 2) activeTab = 0;
+        if (!showPlaylists && activeTab == 0) activeTab = showEpisodes ? 1 : (showAudioSubs ? 2 : 3);
+        if (!showEpisodes && activeTab == 1) activeTab = showPlaylists ? 0 : (showAudioSubs ? 2 : 3);
+        if (!showAudioSubs && activeTab == 2) activeTab = showPlaylists ? 0 : (showEpisodes ? 1 : 3);
 
         List<String> tabNames = new ArrayList<>();
         List<Integer> tabIds = new ArrayList<>();
-        tabNames.add("Playlists");        tabIds.add(0);
+        if (showPlaylists) {
+            String tab0 = UmdNative.isAudioDisc()
+                    ? "Tracks"
+                    : ((isSpongeBobVol1() || isHannahMontanaBonus()) ? "Episodes" : "Playlists");
+            tabNames.add(tab0);
+            tabIds.add(0);
+        }
         if (showEpisodes) {
             tabNames.add("Episodes");     tabIds.add(1);
         }
@@ -1257,6 +1915,11 @@ public class MainActivity extends Activity {
             for (int i = 0; i < n; i++) {
                 String raw = UmdNative.getPlaylistName(i);
                 if (raw.contains("_Ep") || raw.equals("1_Blk")) continue;
+                if (isTomAndJerryVol1() && raw.equals("5_Still")) continue;
+                if (isSpongeBobVol1() && (raw.startsWith("Credits") || raw.startsWith("Menu") || raw.startsWith("Logo"))) continue;
+                if (isHannahMontanaBonus() && raw.equals("Logo")) continue;
+                if (isHistoryOfBoA() && (raw.equals("movie4") || raw.equals("movie5") || raw.equals("movie6")
+                        || raw.equals("movie7") || raw.equals("movie8") || raw.equals("movie11"))) continue;
                 int ci = UmdNative.getPlaylistClipIndex(i);
                 if (ci < 0) continue;
                 double dur = UmdNative.getPlaylistDurationSec(i);
@@ -1265,17 +1928,16 @@ public class MainActivity extends Activity {
                 double start = UmdNative.getPlaylistStartSec(i);
                 double end = start + dur;
                 String disp = prettyPlName(raw);
-                boolean wide = isHannahMontanaBonus() && raw.equals("Logo");
                 String subLine;
-                if (isHannahMontanaBonus() && raw.equals("Logo")) {
-                    subLine = "Theatrical Trailer  •  16:9  •  " + fmtTime(dur);
+                if (isSpongeBobVol1() && raw.startsWith("Feature")) {
+                    subLine = "Episode " + raw.substring(7).trim() + "  •  " + fmtTime(dur);
                 } else if (isHannahMontanaBonus() && raw.startsWith("Episode")) {
                     subLine = "Episode " + raw.substring(7).trim() + "  •  " + fmtTime(dur);
                 } else {
                     subLine = UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur);
                 }
                 body.addView(makeRow(disp, subLine,
-                        "▶ Play", v -> launchPlayback(ci, start, end, disp, wide)));
+                        "▶ Play", v -> launchPlayback(ci, start, end, disp, false)));
             }
         } else if (activeTab == 1) {
             int n = UmdNative.getPlaylistCount();

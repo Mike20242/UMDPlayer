@@ -26,6 +26,7 @@ public final class UmdNative {
     public static native String   getDiscId();
     public static native String   getSystemVer();
     public static native String   getRcoName();
+    public static native boolean  isAudioDisc();
 
     public static native byte[]   getIcon0Png();
     public static native byte[]   getPic1Png();
@@ -72,6 +73,22 @@ public final class UmdNative {
      * Synthesize the Rust PSP-inspired stereo startup chime (interleaved S16 PCM L/R).
      */
     public static native short[]  synthSplashAudio(int numFrames, int sampleRate);
+
+    /**
+     * Synthesize the Rust-PSP easter egg fanfare (interleaved S16 PCM L/R).
+     */
+    public static native short[]  synthEasterEggFanfare(int numFrames, int sampleRate);
+
+    /**
+     * Return an ARGB8888 rainbow color from the Rust-PSP color wheel.
+     */
+    public static native int      getEasterEggColor(int step);
+
+    /**
+     * Decode a RIFF/WAVE ATRAC3+ SND0.AT3 file into a loop-trimmed stereo S16 PCM array.
+     * outMeta[0] = sampleRate, outMeta[1] = channels (2), outMeta[2] = frameCount.
+     */
+    public static native short[]  decodeSnd0At3(String filePath, int[] outMeta);
 
     private UmdNative() {}
 }

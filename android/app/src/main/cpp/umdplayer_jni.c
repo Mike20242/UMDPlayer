@@ -20,8 +20,10 @@
 #include <android/log.h>
 #include <jni.h>
 
-extern void umd_splash_render(uint8_t *out_rgba, size_t len, float time_sec);
-extern void umd_splash_synth_audio(int16_t *out_pcm, size_t num_frames, uint32_t sample_rate);
+extern void     umd_splash_render(uint8_t *out_rgba, size_t len, float time_sec);
+extern void     umd_splash_synth_audio(int16_t *out_pcm, size_t num_frames, uint32_t sample_rate);
+extern void     umd_easter_egg_fanfare(int16_t *out_pcm, size_t num_frames, uint32_t sample_rate);
+extern uint32_t umd_easter_egg_color(uint8_t step);
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -358,6 +360,15 @@ Java_com_psprecomp_umdplayer_UmdNative_getRcoName(JNIEnv *env, jclass clazz) {
     (void)clazz;
     pthread_mutex_lock(&g_mu);
     jstring r = (*env)->NewStringUTF(env, g_disc_loaded ? g_disc.rco_name : "");
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_isAudioDisc(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_mu);
+    jboolean r = (g_disc_loaded && g_disc.is_audio_disc) ? JNI_TRUE : JNI_FALSE;
     pthread_mutex_unlock(&g_mu);
     return r;
 }
@@ -921,6 +932,231 @@ Java_com_psprecomp_umdplayer_UmdNative_synthSplashAudio(JNIEnv *env, jclass claz
     if (arr) {
         (*env)->SetShortArrayRegion(env, arr, 0, (jsize)nsamples, (const jshort *)pcm);
     }
+    free(pcm);
+    return arr;
+}
+
+/* ---- Rust-PSP easter egg fanfare & rainbow color wheel ---------------- */
+
+JNIEXPORT jshortArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_synthEasterEggFanfare(JNIEnv *env, jclass clazz,
+                                                             jint numFrames, jint sampleRate) {
+    (void)clazz;
+    if (numFrames <= 0 || numFrames > 480000 || sampleRate < 8000 || sampleRate > 96000) {
+        return NULL;
+    }
+    size_t nsamples = (size_t)numFrames * 2u;
+    int16_t *pcm = (int16_t *)malloc(nsamples * sizeof(int16_t));
+    if (!pcm) return NULL;
+
+    umd_easter_egg_fanfare(pcm, (size_t)numFrames, (uint32_t)sampleRate);
+
+    jshortArray arr = (*env)->NewShortArray(env, (jsize)nsamples);
+    if (arr) {
+        (*env)->SetShortArrayRegion(env, arr, 0, (jsize)nsamples, (const jshort *)pcm);
+    }
+    free(pcm);
+    return arr;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getEasterEggColor(JNIEnv *env, jclass clazz, jint step) {
+    (void)env; (void)clazz;
+    return (jint)umd_easter_egg_color((uint8_t)(step & 0xFF));
+}
+
+/* ---- Loopable RIFF/WAVE ATRAC3+ (SND0.AT3) decoder -------------------- */
+
+static uint16_t rd16_le_u(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t rd32_le_u(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+JNIEXPORT jshortArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_decodeSnd0At3(JNIEnv *env, jclass clazz,
+                                                     jstring filePath, jintArray outMeta) {
+    (void)clazz;
+    if (!filePath) return NULL;
+    const char *path = (*env)->GetStringUTFChars(env, filePath, NULL);
+    if (!path) return NULL;
+
+    FILE *fp = fopen(path, "rb");
+    (*env)->ReleaseStringUTFChars(env, filePath, path);
+    if (!fp) return NULL;
+
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long fsz = ftell(fp);
+    if (fsz < 44 || fsz > 16 * 1024 * 1024) { fclose(fp); return NULL; }
+    rewind(fp);
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1, (size_t)fsz, fp);
+    fclose(fp);
+    if (got < 44 || memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
+        free(buf);
+        return NULL;
+    }
+
+    int sample_rate = 0, channels = 0, block_align = 0;
+    const uint8_t *data_ptr = NULL;
+    size_t data_sz = 0;
+    uint32_t fact_samples = 0, fact_delay = 0;
+    uint32_t smpl_start = 0, smpl_end = 0;
+    int has_smpl_loop = 0;
+
+    size_t pos = 12;
+    while (pos + 8 <= got) {
+        const uint8_t *cid = buf + pos;
+        uint32_t csz = rd32_le_u(buf + pos + 4);
+        size_t cdata = pos + 8;
+        if (cdata + csz > got) break;
+
+        if (memcmp(cid, "fmt ", 4) == 0 && csz >= 16) {
+            channels = (int)rd16_le_u(buf + cdata + 2);
+            sample_rate = (int)rd32_le_u(buf + cdata + 4);
+            block_align = (int)rd16_le_u(buf + cdata + 12);
+        } else if (memcmp(cid, "fact", 4) == 0 && csz >= 8) {
+            fact_samples = rd32_le_u(buf + cdata);
+            fact_delay = rd32_le_u(buf + cdata + 4);
+        } else if (memcmp(cid, "smpl", 4) == 0 && csz >= 36) {
+            uint32_t nloops = rd32_le_u(buf + cdata + 28);
+            if (nloops > 0 && csz >= 36 + 24) {
+                smpl_start = rd32_le_u(buf + cdata + 36 + 8);
+                smpl_end = rd32_le_u(buf + cdata + 36 + 12);
+                has_smpl_loop = 1;
+            }
+        } else if (memcmp(cid, "data", 4) == 0) {
+            data_ptr = buf + cdata;
+            data_sz = csz;
+        }
+        pos = cdata + csz + (csz & 1u);
+    }
+
+    if (!data_ptr || data_sz == 0 || sample_rate <= 0 || channels <= 0 || block_align <= 0) {
+        free(buf);
+        return NULL;
+    }
+
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_ATRAC3P);
+    if (!codec) { free(buf); return NULL; }
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *fr = av_frame_alloc();
+    if (!ctx || !pkt || !fr) {
+        if (fr) av_frame_free(&fr);
+        if (pkt) av_packet_free(&pkt);
+        if (ctx) avcodec_free_context(&ctx);
+        free(buf);
+        return NULL;
+    }
+
+    ctx->sample_rate = sample_rate;
+    av_channel_layout_default(&ctx->ch_layout, channels);
+    ctx->block_align = block_align;
+    if (avcodec_open2(ctx, codec, NULL) < 0) {
+        LOGE("SND0.AT3: failed to open ATRAC3+ decoder (%d Hz, %d ch, align=%d)",
+             sample_rate, channels, block_align);
+        av_frame_free(&fr);
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+        free(buf);
+        return NULL;
+    }
+
+    size_t max_pkts = data_sz / (size_t)block_align;
+    size_t pcm_cap_frames = (max_pkts + 4u) * 2048u;
+    size_t pcm_len_frames = 0;
+    int16_t *pcm = (int16_t *)malloc(pcm_cap_frames * 2u * sizeof(int16_t));
+    if (!pcm) {
+        av_frame_free(&fr);
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+        free(buf);
+        return NULL;
+    }
+
+    for (size_t p = 0; p < max_pkts; p++) {
+        if (av_new_packet(pkt, block_align) != 0) break;
+        memcpy(pkt->data, data_ptr + p * (size_t)block_align, (size_t)block_align);
+        if (avcodec_send_packet(ctx, pkt) == 0) {
+            while (avcodec_receive_frame(ctx, fr) == 0) {
+                int nb = fr->nb_samples;
+                int ch = fr->ch_layout.nb_channels;
+                if (ch < 1) ch = 1;
+                if (pcm_len_frames + (size_t)nb > pcm_cap_frames) {
+                    size_t ncap = pcm_cap_frames * 2u + (size_t)nb;
+                    int16_t *npcm = (int16_t *)realloc(pcm, ncap * 2u * sizeof(int16_t));
+                    if (!npcm) { av_frame_unref(fr); break; }
+                    pcm = npcm;
+                    pcm_cap_frames = ncap;
+                }
+                int16_t *dst = pcm + pcm_len_frames * 2u;
+                if (fr->format == AV_SAMPLE_FMT_FLTP) {
+                    const float *l = (const float *)fr->extended_data[0];
+                    const float *r = (ch > 1) ? (const float *)fr->extended_data[1] : l;
+                    for (int i = 0; i < nb; i++) {
+                        dst[i * 2]     = flt_to_s16(l[i]);
+                        dst[i * 2 + 1] = flt_to_s16(r[i]);
+                    }
+                } else if (fr->format == AV_SAMPLE_FMT_FLT) {
+                    const float *s = (const float *)fr->extended_data[0];
+                    for (int i = 0; i < nb; i++) {
+                        dst[i * 2]     = flt_to_s16(s[i * ch]);
+                        dst[i * 2 + 1] = flt_to_s16(s[i * ch + (ch > 1 ? 1 : 0)]);
+                    }
+                } else {
+                    memset(dst, 0, (size_t)nb * 2u * sizeof(int16_t));
+                }
+                pcm_len_frames += (size_t)nb;
+                av_frame_unref(fr);
+            }
+        }
+        av_packet_unref(pkt);
+    }
+
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    free(buf);
+
+    if (pcm_len_frames == 0) {
+        free(pcm);
+        return NULL;
+    }
+
+    /* Slice cleanly using smpl loop points (or fact encoder delay/length) */
+    size_t start_fr = 0;
+    size_t end_fr = pcm_len_frames;
+    if (has_smpl_loop && smpl_end > smpl_start && smpl_end < pcm_len_frames) {
+        start_fr = (size_t)smpl_start;
+        end_fr = (size_t)smpl_end + 1u;
+    } else if (fact_samples > 0) {
+        if ((size_t)fact_delay < pcm_len_frames) start_fr = (size_t)fact_delay;
+        if (start_fr + (size_t)fact_samples <= pcm_len_frames) {
+            end_fr = start_fr + (size_t)fact_samples;
+        }
+    }
+    if (end_fr > pcm_len_frames) end_fr = pcm_len_frames;
+    if (end_fr <= start_fr) { start_fr = 0; end_fr = pcm_len_frames; }
+
+    size_t out_frames = end_fr - start_fr;
+    size_t out_samples = out_frames * 2u;
+    jshortArray arr = (*env)->NewShortArray(env, (jsize)out_samples);
+    if (arr) {
+        (*env)->SetShortArrayRegion(env, arr, 0, (jsize)out_samples,
+                                    (const jshort *)(pcm + start_fr * 2u));
+    }
+    if (outMeta && (*env)->GetArrayLength(env, outMeta) >= 3) {
+        jint m[3] = { sample_rate, 2, (jint)out_frames };
+        (*env)->SetIntArrayRegion(env, outMeta, 0, 3, m);
+    }
+    LOGI("Decoded SND0.AT3: sr=%d raw=%zu loop=[%zu..%zu) out=%zu frames",
+         sample_rate, pcm_len_frames, start_fr, end_fr, out_frames);
     free(pcm);
     return arr;
 }

@@ -9,6 +9,7 @@
 - Android NDK `27.2.12479018` (or override `ndkVersion` in `android/app/build.gradle`)
 - CMake `3.22.1` (from the Android SDK)
 - Gradle `8.10.2` (with AGP `8.7.3`)
+- Rust toolchain (`rustc` with `aarch64-linux-android` target installed, for the `#![no_std]` startup/easter-egg modules in `android/app/src/main/rust/`)
 - `curl`, `tar`, `xz`, `make` (for building the minimal ATRAC3+ decoder)
 
 ### 1. Build the minimal LGPL ATRAC3+ decoder

@@ -41,6 +41,7 @@ typedef struct {
     char     title[256];        /* UTF-8 from PARAM.SFO */
     char     system_ver[32];    /* e.g. "2.00" */
     uint32_t parental_level;
+    uint32_t music_video;       /* PARAM.SFO MUSIC_VIDEO flag (1 = UMD Music) */
 } umd_meta;
 
 /* ---- CLP (CLPI0088) stream descriptors & EP seek map --------------------- */
@@ -117,6 +118,7 @@ typedef struct {
 typedef struct {
     char           iso_path[1024];
     FILE          *fp;
+    int            is_audio_disc;   /* 0 = UMD_VIDEO, 1 = UMD_AUDIO (UMD Music) */
     umd_meta       meta;
 
     uint8_t       *icon0_png;

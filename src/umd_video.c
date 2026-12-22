@@ -208,6 +208,8 @@ static void parse_sfo(const uint8_t *d, size_t len, umd_meta *m) {
             m->system_ver[n] = '\0';
         } else if (strcmp(key, "PARENTAL_LEVEL") == 0 && fmt == 0x0404 && dlen >= 4) {
             m->parental_level = rd32_le(val);
+        } else if (strcmp(key, "MUSIC_VIDEO") == 0 && fmt == 0x0404 && dlen >= 4) {
+            m->music_video = rd32_le(val);
         }
     }
 }
@@ -593,18 +595,35 @@ static int umd_disc_open_fp(FILE *fp, const char *iso_path, umd_disc *out, char 
     if (n > 1024) n = 1024;
 
     int found_umd_video = 0;
+    int found_umd_audio = 0;
     for (int i = 0; i < n; i++) {
         if (entries[i].is_dir && ieq_str(entries[i].path, "/UMD_VIDEO"))
             found_umd_video = 1;
+        else if (entries[i].is_dir && ieq_str(entries[i].path, "/UMD_AUDIO"))
+            found_umd_audio = 1;
     }
-    if (!found_umd_video) {
-        set_err(errbuf, errlen, "This ISO does not contain a /UMD_VIDEO directory.");
+    if (!found_umd_video && !found_umd_audio) {
+        set_err(errbuf, errlen, "This ISO does not contain a /UMD_VIDEO or /UMD_AUDIO directory.");
         free(entries);
         umd_disc_close(out);
         return -1;
     }
+    const char *media_root = found_umd_video ? "/UMD_VIDEO" : "/UMD_AUDIO";
+    out->is_audio_disc = found_umd_video ? 0 : 1;
 
-    /* Count & gather clips from /UMD_VIDEO/STREAM/ */
+    char p_sfo[32], p_icon0[32], p_pic1[32], p_pl[32], p_stream[32], p_rco[32], p_clp[32];
+    snprintf(p_sfo,    sizeof(p_sfo),    "%s/PARAM.SFO",    media_root);
+    snprintf(p_icon0,  sizeof(p_icon0),  "%s/ICON0.PNG",    media_root);
+    snprintf(p_pic1,   sizeof(p_pic1),   "%s/PIC1.PNG",     media_root);
+    snprintf(p_pl,     sizeof(p_pl),     "%s/PLAYLIST.UMD", media_root);
+    snprintf(p_stream, sizeof(p_stream), "%s/STREAM/",      media_root);
+    snprintf(p_rco,    sizeof(p_rco),    "%s/RESOURCE/",    media_root);
+    snprintf(p_clp,    sizeof(p_clp),    "%s/CLIPINF/",     media_root);
+    size_t len_stream = strlen(p_stream);
+    size_t len_rco = strlen(p_rco);
+    size_t len_clp = strlen(p_clp);
+
+    /* Count & gather clips from <media_root>/STREAM/ */
     int clip_cap = 32;
     out->clips = (umd_clip *)calloc((size_t)clip_cap, sizeof(umd_clip));
     for (int i = 0; i < n; i++) {
@@ -613,22 +632,22 @@ static int umd_disc_open_fp(FILE *fp, const char *iso_path, umd_disc *out, char 
         if (ieq_str(p, "/UMD_DATA.BIN")) {
             uint8_t *b = umd_iso_read_entry(fp, &entries[i]);
             if (b) { parse_umd_data(b, (size_t)entries[i].size, &out->meta); free(b); }
-        } else if (ieq_str(p, "/UMD_VIDEO/PARAM.SFO")) {
+        } else if (ieq_str(p, p_sfo)) {
             uint8_t *b = umd_iso_read_entry(fp, &entries[i]);
             if (b) { parse_sfo(b, (size_t)entries[i].size, &out->meta); free(b); }
-        } else if (ieq_str(p, "/UMD_VIDEO/ICON0.PNG")) {
+        } else if (ieq_str(p, p_icon0)) {
             out->icon0_png = umd_iso_read_entry(fp, &entries[i]);
             if (out->icon0_png) out->icon0_size = (size_t)entries[i].size;
-        } else if (ieq_str(p, "/UMD_VIDEO/PIC1.PNG")) {
+        } else if (ieq_str(p, p_pic1)) {
             out->pic1_png = umd_iso_read_entry(fp, &entries[i]);
             if (out->pic1_png) out->pic1_size = (size_t)entries[i].size;
-        } else if (ieq_str(p, "/UMD_VIDEO/PLAYLIST.UMD")) {
+        } else if (ieq_str(p, p_pl)) {
             uint8_t *b = umd_iso_read_entry(fp, &entries[i]);
             if (b) {
                 umd_parse_playlist(b, (size_t)entries[i].size, &out->playlists, &out->n_playlists);
                 free(b);
             }
-        } else if (strncmp(p, "/UMD_VIDEO/STREAM/", 18) == 0 && strstr(p, ".MPS")) {
+        } else if (strncmp(p, p_stream, len_stream) == 0 && strstr(p, ".MPS")) {
             if (out->n_clips >= clip_cap) {
                 clip_cap *= 2;
                 umd_clip *nc = (umd_clip *)realloc(out->clips, (size_t)clip_cap * sizeof(umd_clip));
@@ -640,7 +659,7 @@ static int umd_disc_open_fp(FILE *fp, const char *iso_path, umd_disc *out, char 
             extract_stem(p, c->clip_name, sizeof(c->clip_name));
             c->mps_lba  = entries[i].lba;
             c->mps_size = entries[i].size;
-        } else if (strncmp(p, "/UMD_VIDEO/RESOURCE/", 20) == 0 && strstr(p, ".RCO") &&
+        } else if (strncmp(p, p_rco, len_rco) == 0 && strstr(p, ".RCO") &&
                    out->n_rco_images == 0) {
             uint8_t *b = umd_iso_read_entry(fp, &entries[i]);
             if (b) {
@@ -654,12 +673,14 @@ static int umd_disc_open_fp(FILE *fp, const char *iso_path, umd_disc *out, char 
 
     if (out->n_clips > 1)
         qsort(out->clips, (size_t)out->n_clips, sizeof(umd_clip), cmp_clip_name);
+    if (out->meta.music_video != 0)
+        out->is_audio_disc = 1;
 
     /* Attach matching CLIPINF .CLP files */
     for (int i = 0; i < n; i++) {
         if (entries[i].is_dir) continue;
         const char *p = entries[i].path;
-        if (strncmp(p, "/UMD_VIDEO/CLIPINF/", 19) == 0 && strstr(p, ".CLP")) {
+        if (strncmp(p, p_clp, len_clp) == 0 && strstr(p, ".CLP")) {
             char stem[16];
             extract_stem(p, stem, sizeof(stem));
             int ci = umd_find_clip(out, stem);
@@ -807,7 +828,9 @@ int umd_extract_iso_fd(int fd, const char *dest_root,
     if (n > 1024) n = 1024;
 
     int found_umd_video = 0;
-    int has_mps = 0;
+    int found_umd_audio = 0;
+    int has_mps_video = 0;
+    int has_mps_audio = 0;
     umd_meta meta;
     memset(&meta, 0, sizeof(meta));
     uint64_t total_bytes = 0;
@@ -815,6 +838,7 @@ int umd_extract_iso_fd(int fd, const char *dest_root,
     for (int i = 0; i < n; i++) {
         if (entries[i].is_dir) {
             if (ieq_str(entries[i].path, "/UMD_VIDEO")) found_umd_video = 1;
+            else if (ieq_str(entries[i].path, "/UMD_AUDIO")) found_umd_audio = 1;
             continue;
         }
         const char *p = entries[i].path;
@@ -823,16 +847,27 @@ int umd_extract_iso_fd(int fd, const char *dest_root,
             if (b) { parse_umd_data(b, (size_t)entries[i].size, &meta); free(b); }
             total_bytes += entries[i].size;
         } else if (strncmp(p, "/UMD_VIDEO/", 11) == 0) {
-            total_bytes += entries[i].size;
-            if (ieq_suffix(p, ".MPS")) has_mps = 1;
+            if (ieq_suffix(p, ".MPS")) has_mps_video = 1;
+        } else if (strncmp(p, "/UMD_AUDIO/", 11) == 0) {
+            if (ieq_suffix(p, ".MPS")) has_mps_audio = 1;
         }
     }
 
-    if (!found_umd_video || !has_mps) {
+    int use_video = found_umd_video && has_mps_video;
+    int use_audio = !use_video && found_umd_audio && has_mps_audio;
+    if (!use_video && !use_audio) {
         free(entries);
         fclose(fp);
         set_err(errbuf, errlen, "Hey! That's not the correct ISO! Try again!");
         return -2;
+    }
+    const char *media_root = use_video ? "/UMD_VIDEO" : "/UMD_AUDIO";
+    const char *media_sub  = use_video ? "/UMD_VIDEO/" : "/UMD_AUDIO/";
+    size_t media_sub_len   = strlen(media_sub);
+    for (int i = 0; i < n; i++) {
+        if (!entries[i].is_dir && strncmp(entries[i].path, media_sub, media_sub_len) == 0) {
+            total_bytes += entries[i].size;
+        }
     }
 
     char catalog[64];
@@ -861,8 +896,8 @@ int umd_extract_iso_fd(int fd, const char *dest_root,
 
     for (int i = 0; i < n; i++) {
         const char *p = entries[i].path;
-        int want = ieq_str(p, "/UMD_DATA.BIN") || (strncmp(p, "/UMD_VIDEO/", 11) == 0) ||
-                   ieq_str(p, "/UMD_VIDEO");
+        int want = ieq_str(p, "/UMD_DATA.BIN") || (strncmp(p, media_sub, media_sub_len) == 0) ||
+                   ieq_str(p, media_root);
         if (!want) continue;
 
         char dst[1280];
@@ -953,35 +988,43 @@ int umd_disc_open_dir(const char *dir_path, umd_disc *out,
     char path[1280];
     size_t sz = 0;
 
+    /* Detect UMD_VIDEO (movie/TV) or UMD_AUDIO (Japanese UMD Music) */
+    char stream_dir[1200];
+    const char *media_dir = "UMD_VIDEO";
+    snprintf(stream_dir, sizeof(stream_dir), "%s/UMD_VIDEO/STREAM", dir_path);
+    DIR *sd = opendir(stream_dir);
+    if (!sd) {
+        media_dir = "UMD_AUDIO";
+        out->is_audio_disc = 1;
+        snprintf(stream_dir, sizeof(stream_dir), "%s/UMD_AUDIO/STREAM", dir_path);
+        sd = opendir(stream_dir);
+    }
+    if (!sd) {
+        set_err(errbuf, errlen, "Missing UMD_VIDEO/STREAM or UMD_AUDIO/STREAM directory.");
+        umd_disc_close(out);
+        return -1;
+    }
+
     snprintf(path, sizeof(path), "%s/UMD_DATA.BIN", dir_path);
     uint8_t *b = read_whole_file(path, &sz);
     if (b) { parse_umd_data(b, sz, &out->meta); free(b); }
 
-    snprintf(path, sizeof(path), "%s/UMD_VIDEO/PARAM.SFO", dir_path);
+    snprintf(path, sizeof(path), "%s/%s/PARAM.SFO", dir_path, media_dir);
     b = read_whole_file(path, &sz);
     if (b) { parse_sfo(b, sz, &out->meta); free(b); }
+    if (out->meta.music_video != 0) out->is_audio_disc = 1;
 
-    snprintf(path, sizeof(path), "%s/UMD_VIDEO/ICON0.PNG", dir_path);
+    snprintf(path, sizeof(path), "%s/%s/ICON0.PNG", dir_path, media_dir);
     out->icon0_png = read_whole_file(path, &out->icon0_size);
 
-    snprintf(path, sizeof(path), "%s/UMD_VIDEO/PIC1.PNG", dir_path);
+    snprintf(path, sizeof(path), "%s/%s/PIC1.PNG", dir_path, media_dir);
     out->pic1_png = read_whole_file(path, &out->pic1_size);
 
-    snprintf(path, sizeof(path), "%s/UMD_VIDEO/PLAYLIST.UMD", dir_path);
+    snprintf(path, sizeof(path), "%s/%s/PLAYLIST.UMD", dir_path, media_dir);
     b = read_whole_file(path, &sz);
     if (b) {
         umd_parse_playlist(b, sz, &out->playlists, &out->n_playlists);
         free(b);
-    }
-
-    /* Scan STREAM/ for .MPS files */
-    char stream_dir[1200];
-    snprintf(stream_dir, sizeof(stream_dir), "%s/UMD_VIDEO/STREAM", dir_path);
-    DIR *sd = opendir(stream_dir);
-    if (!sd) {
-        set_err(errbuf, errlen, "Missing UMD_VIDEO/STREAM directory.");
-        umd_disc_close(out);
-        return -1;
     }
     int clip_cap = 16;
     out->clips = (umd_clip *)calloc((size_t)clip_cap, sizeof(umd_clip));
@@ -1014,10 +1057,12 @@ int umd_disc_open_dir(const char *dir_path, umd_disc *out,
     }
     if (out->n_clips > 1)
         qsort(out->clips, (size_t)out->n_clips, sizeof(umd_clip), cmp_clip_name);
+    if (out->meta.music_video != 0)
+        out->is_audio_disc = 1;
 
     /* Attach CLIPINF .CLP files */
     char clp_dir[1200];
-    snprintf(clp_dir, sizeof(clp_dir), "%s/UMD_VIDEO/CLIPINF", dir_path);
+    snprintf(clp_dir, sizeof(clp_dir), "%s/%s/CLIPINF", dir_path, media_dir);
     DIR *cd = opendir(clp_dir);
     if (cd) {
         while ((de = readdir(cd)) != NULL) {
@@ -1037,7 +1082,7 @@ int umd_disc_open_dir(const char *dir_path, umd_disc *out,
 
     /* Load first RESOURCE .RCO */
     char rco_dir[1200];
-    snprintf(rco_dir, sizeof(rco_dir), "%s/UMD_VIDEO/RESOURCE", dir_path);
+    snprintf(rco_dir, sizeof(rco_dir), "%s/%s/RESOURCE", dir_path, media_dir);
     DIR *rd = opendir(rco_dir);
     if (rd) {
         while ((de = readdir(rd)) != NULL) {

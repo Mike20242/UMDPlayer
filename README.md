@@ -1,36 +1,41 @@
 # UMDPlayer
 
-An experimental **PSP UMD Video** player for Android built using [psprecomp](https://github.com/sp00nznet/psprecomp), powered by a zero-dependency C11 UMD Video parser/demuxer.
+An experimental **PSP UMD Video & UMD Music** player for Android built using [psprecomp](https://github.com/sp00nznet/psprecomp), powered by a zero-dependency C11 container parser/demuxer and pure-Rust startup effects.
 
 ---
 
 ## Features
 
-- **Zero-dependency C11 UMD Video core** (`include/psprecomp/umd_video.h`, `src/umd_video.c`)
+- **Zero-dependency C11 UMD Video / UMD Music core** (`include/psprecomp/umd_video.h`, `src/umd_video.c`)
   - 64-bit-safe ISO9660 reader (`umd_disc_open` / `umd_disc_open_fd`), **ISO extractor** (`umd_extract_iso_fd`), and **extracted-folder loader** (`umd_disc_open_dir`).
-  - Parses `UMD_DATA.BIN` (catalog ID & disc type), `PARAM.SFO` (UTF-8 Japanese/English titles, firmware version, parental level), `ICON0.PNG`, and `PIC1.PNG`.
+  - Supports both **UMD Video** (`/UMD_VIDEO/`) and **UMD Music** (`/UMD_AUDIO/` as well as `/UMD_VIDEO/` discs flagged with `PARAM.SFO` `MUSIC_VIDEO = 1`).
+  - Parses `UMD_DATA.BIN` (catalog ID & disc type), `PARAM.SFO` (UTF-8 titles, firmware version, parental level, `MUSIC_VIDEO` flag), `ICON0.PNG`, and `PIC1.PNG`.
   - Parses `PLAYLIST.UMD` (`UMDV0088`) — all playlists, clip references, 90 kHz in/out timestamps, and chapter marks.
   - Parses `CLIPINF/*.CLP` (`CLPI0088`) — video/audio/subtitle descriptors with ISO 639-1 language codes and full **EP keyframe seek maps**.
   - Extracts embedded PNG menu textures and `tex_*` labels from `RESOURCE/*.RCO` (`\0PRF`).
-  - Streaming MPEG-PS (`STREAM/*.MPS`) demuxer: H.264 video (`0xE0`), ATRAC3+ audio (`0xBD/0x00..` with `0x0F 0xD0` header parsing), and embedded **PNG subtitle overlays** (`0xBD/0x80..` with multi-packet reassembly, display duration, and coordinates).
+  - Streaming MPEG-PS (`STREAM/*.MPS`) demuxer: H.264 video (`0xE0`), ATRAC3+ audio (`0xBD/0x00..` with `0x0F 0xD0` header parsing), and embedded **PNG subtitle overlays** (`0xBD/0x80..` with multi-packet continuation reassembly, display duration, and coordinates).
 - **Android App (`android/`, `com.psprecomp.umdplayer`, `arm64-v8a`)**
   - Landscape-only (`sensorLandscape`) with immersive sticky fullscreen hiding status and navigation bars.
-  - Apple TV-style landscape home screen with full-bleed `PIC1.PNG` artwork, bold hero title, and a floating glass dock with three tiles: **Import ISO**, **Play Movie**, and **Library** (**Play Movie** and **Library** stay greyed out until at least one ISO is imported).
-  - Streaming-service-style **Library** shelf showing extracted disc posters and titles; **hold (long-press)** any title to permanently delete it or keep it.
+  - Pure-Rust `#![no_std]` startup sequence (`android/app/src/main/rust/`): PSP-inspired 3D boot animation and procedurally synthesized stereo startup chime on cold launch (tap or Back to skip), plus a hidden 10-tap fanfare easter egg on the **UMDPlayer** badge.
+  - Apple TV-style landscape home screen with full-bleed `PIC1.PNG` artwork, bold hero title, top-right **Episodes / Tracks / Disc Menu**, **About**, and **UMDPlayer** pills, and a floating glass dock (**Import ISO**, **Play Movie** / **Play Music**, **Library**).
+  - Categorized streaming-style **Library** with separate **UMD Video** and **UMD Music** horizontal 16:9 poster shelves; tap any title to select it and return to Home, or **hold (long-press)** to delete/keep it.
   - Validates imported ISOs and rejects PSP game/invalid ISOs with `"Hey! That's not the correct ISO! Try again!"`.
-  - Extracts imported UMD Video contents into `/sdcard/UMDPlayer/<catalog_id>/` (internal shared storage, requires All files access on Android 11+) with a live progress indicator, and remembers extracted discs automatically across app restarts.
-  - Plays directly from the extracted local `STREAM/*.MPS` files for fast, smooth I/O.
-  - Hardware-accelerated H.264 decoding via `MediaCodec` (`SurfaceView`) with realtime priority, accurate PES PTS tracking across B-frames and multi-pack access units, and a 4-thread pipeline (`UMDDemux`, `UMDAudio`, `UMDVideoIn`, `UMDVideoOut`) synced to the `AudioTrack` hardware clock.
-  - Uses a minimal standalone LGPL `arm64-v8a` `libavcodec_atrac3p.so` (built by `android/scripts/build_ffmpeg_atrac3p.sh`) for ATRAC3+ audio and Android's `BitmapFactory` for PNG artwork and live subtitle overlays.
+  - Extracts imported discs into `/sdcard/UMDPlayer/<catalog_id>/` (internal shared storage, requires All files access on Android 11+) with live progress, and auto-discovers them across restarts.
+  - Decodes and gaplessly loops `SND0.AT3` background audio (using `smpl`/`fact` loop points via `libavcodec_atrac3p.so`) when a selected disc includes it.
+  - Sequential **Play Movie** / **Play Music** playback queues seamlessly advance across clips without returning to the menu; single-track/no-subtitle clips automatically hide `Audio`, `Sub`, and `Audio & Subs` controls.
+  - Hardware-accelerated H.264 decoding via `MediaCodec` (`SurfaceView`) with realtime priority, auto-calibrated PAFF/progressive PES PTS tracking, and a 4-thread pipeline (`UMDDemux`, `UMDAudio`, `UMDVideoIn`, `UMDVideoOut`) synced to the `AudioTrack` hardware clock.
+  - Time-synced PNG subtitle overlays rendered inside the active video rect.
 - **CLI Disc Inspector** (`tools/allegrexrecomp/`)
   - `allegrexrecomp info <file.iso>` detects `/UMD_VIDEO/` discs and prints disc ID, title, RCO PNG count, stream descriptors/languages/EP keyframe counts, and all playlists with durations.
 
-## Tested Disc
+## Tested Discs
 
-Verified format parsing against a personal dump of **Tom & Jerry Volume 1 (Japan)** (`NFPA-64829` — `トム&ジェリー Vol.1`, `1.74 GB` ISO):
-- `00001.MPS`: 720×480 H.264 (SAR 10:11), `ATRAC3+:ja`, `ATRAC3+:en`, `SUB:ja`, `SUB:en`, `SUB:ja`, 4,059 EP keyframes
-- 19 playlists (`3_Main` 95:48.74, `6_Ep1`–`19_Ep14`, `4_tokuten` 0:53.05, `2_Pre` 0:25.02, `5_Still` 0:04.00)
-- `JA100000.RCO`: 64 embedded PNG menu textures
+| Title | ID / Folder | Type | Highlights |
+| --- | --- | --- | --- |
+| **Tom & Jerry Volume 1 (Japan)** (`トム&ジェリー Vol.1`) | `NFPA-64829` | UMD Video | 720×480 PAFF H.264, `ATRAC3+` (`ja`, `en`), 3 PNG sub tracks (first `ja` mapped as `cn`), 14 mapped episodes, `JA100000.RCO` (64 PNGs) |
+| **SpongeBob SquarePants Season 1 Volume 1** | `Sponge_Bob` | UMD Video | 10 mapped episodes (`Reef Blower`–`Home Sweet Pineapple`), gapless looping `SND0.AT3` (`44.1 kHz` stereo, `smpl` loop) |
+| **Hannah Montana Bonus Content** *(experimental)* | `HannahMontana` | UMD Video | 3 mapped episodes, single-track/no-sub UI cleanup, `EN100000.RCO` |
+| **History of BoA (Korea)** | `UMKA-10003` | UMD Music | `PARAM.SFO` `MUSIC_VIDEO = 1`, Korean audio (`ko`) + English subs (`en`), 6 main tracks (Parts 1 & 2, Special Features, Intro/Credits) |
 
 ## Quick Start
 
@@ -42,7 +47,7 @@ See [docs/BUILDING.md](docs/BUILDING.md) for prerequisites and full instructions
 # 1. Build the minimal LGPL ATRAC3+ decoder (requires Android NDK)
 bash android/scripts/build_ffmpeg_atrac3p.sh
 
-# 2. Build and install the debug APK
+# 2. Build and install the debug APK (requires rustc with aarch64-linux-android)
 gradle -p android assembleDebug
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -59,12 +64,13 @@ ctest --test-dir build --output-on-failure
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Core library, ISO extractor, and Android 4-thread playback pipeline
-- [docs/UMD_VIDEO_FORMAT.md](docs/UMD_VIDEO_FORMAT.md) — Reverse-engineered UMD Video binary structures
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Core library, UMD Music detection, Rust effects, `SND0.AT3`, and Android 4-thread playback pipeline
+- [docs/UMD_VIDEO_FORMAT.md](docs/UMD_VIDEO_FORMAT.md) — Reverse-engineered UMD Video / UMD Music binary structures
 - [docs/BUILDING.md](docs/BUILDING.md) — Prerequisites and build steps
 
 ## Credits & Legal
 
 - Built on top of **[psprecomp](https://github.com/sp00nznet/psprecomp)** (MIT License — see [LICENSE](LICENSE)).
+- Startup animation/color wheel helpers adapt concepts from **[AndrewAltimit/rust-psp](https://github.com/AndrewAltimit/rust-psp)** examples in `android/app/src/main/rust/`.
 - The core library and recompiler toolkit remain MIT-licensed with zero external dependencies. The optional Android ATRAC3+ shared library (`libavcodec_atrac3p.so`) is built separately from FFmpeg (LGPL-2.1+) and is not committed to this repository.
 - **No copyrighted disc images, artwork, firmware, or decryption keys are included.** Use dumps made from your own discs.

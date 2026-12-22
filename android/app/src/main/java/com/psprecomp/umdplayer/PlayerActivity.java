@@ -68,6 +68,17 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private String label;
     private boolean forceWidescreen;
 
+    // Optional sequential playback queue ("Play Movie" on Home Screen)
+    private int[] seqClipIdx = null;
+    private double[] seqStartSec = null;
+    private double[] seqEndSec = null;
+    private String[] seqLabels = null;
+    private boolean[] seqWidescreen = null;
+    private int seqPos = 0;
+    private int prefAudioIdx = 0;
+    private int prefSubIdx = -1;
+    private View audioSubSpacer;
+
     private static final class SubItem {
         final Bitmap bitmap;
         final long   startUs;
@@ -148,23 +159,41 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        clipIdx    = getIntent().getIntExtra("clipIdx", 0);
-        startSec   = getIntent().getDoubleExtra("startSec", 0.0);
-        endSec     = getIntent().getDoubleExtra("endSec", -1.0);
-        audioSubId = getIntent().getIntExtra("audioSubId", 0);
-        subSubId   = getIntent().getIntExtra("subSubId", -1);
-        label      = getIntent().getStringExtra("label");
-        forceWidescreen = getIntent().getBooleanExtra("isWidescreen", false);
-        if (label == null) label = "UMD Video";
+        seqClipIdx      = getIntent().getIntArrayExtra("seqClipIdx");
+        seqStartSec     = getIntent().getDoubleArrayExtra("seqStartSec");
+        seqEndSec       = getIntent().getDoubleArrayExtra("seqEndSec");
+        seqLabels       = getIntent().getStringArrayExtra("seqLabels");
+        seqWidescreen   = getIntent().getBooleanArrayExtra("seqWidescreen");
+        seqPos          = getIntent().getIntExtra("seqPos", 0);
+        prefAudioIdx    = getIntent().getIntExtra("prefAudioIdx", 0);
+        prefSubIdx      = getIntent().getIntExtra("prefSubIdx", -1);
 
-        clipDurationSec = UmdNative.getClipDurationSec(clipIdx);
-        if (endSec <= startSec + 0.5 || endSec > clipDurationSec + 1.0) {
-            endSec = clipDurationSec;
+        if (seqClipIdx != null && seqClipIdx.length > 0 && seqPos >= 0 && seqPos < seqClipIdx.length) {
+            applyItemMeta(seqClipIdx[seqPos],
+                    seqStartSec != null ? seqStartSec[seqPos] : 0.0,
+                    seqEndSec != null ? seqEndSec[seqPos] : -1.0,
+                    seqLabels != null ? seqLabels[seqPos] : "UMD Video",
+                    seqWidescreen != null && seqWidescreen[seqPos],
+                    true);
+        } else {
+            seqClipIdx = null;
+            clipIdx    = getIntent().getIntExtra("clipIdx", 0);
+            startSec   = getIntent().getDoubleExtra("startSec", 0.0);
+            endSec     = getIntent().getDoubleExtra("endSec", -1.0);
+            audioSubId = getIntent().getIntExtra("audioSubId", 0);
+            subSubId   = getIntent().getIntExtra("subSubId", -1);
+            label      = getIntent().getStringExtra("label");
+            forceWidescreen = getIntent().getBooleanExtra("isWidescreen", false);
+            if (label == null) label = "UMD Video";
+            clipDurationSec = UmdNative.getClipDurationSec(clipIdx);
+            if (endSec <= startSec + 0.5 || endSec > clipDurationSec + 1.0) {
+                endSec = clipDurationSec;
+            }
+            viewDurationSec = Math.max(0.1, endSec - startSec);
+            audioTracks = UmdNative.getClipAudioTracks(clipIdx);
+            subTracks   = UmdNative.getClipSubTracks(clipIdx);
+            currentPtsSec = startSec;
         }
-        viewDurationSec = Math.max(0.1, endSec - startSec);
-        audioTracks = UmdNative.getClipAudioTracks(clipIdx);
-        subTracks   = UmdNative.getClipSubTracks(clipIdx);
-        currentPtsSec = startSec;
         subExecutor = Executors.newSingleThreadExecutor();
 
         FrameLayout root = new FrameLayout(this);
@@ -217,9 +246,9 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         audioBtn.setVisibility(showAudioBtn ? View.VISIBLE : View.GONE);
         osdTop.addView(audioBtn);
 
-        View sp = new View(this);
-        sp.setVisibility((showAudioBtn && showSubBtn) ? View.VISIBLE : View.GONE);
-        osdTop.addView(sp, new LinearLayout.LayoutParams(dp(8), 1));
+        audioSubSpacer = new View(this);
+        audioSubSpacer.setVisibility((showAudioBtn && showSubBtn) ? View.VISIBLE : View.GONE);
+        osdTop.addView(audioSubSpacer, new LinearLayout.LayoutParams(dp(8), 1));
 
         subBtn = new Button(this);
         subBtn.setAllCaps(false);
@@ -436,11 +465,81 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         subView.setLayoutParams(lp);
     }
 
+    private void applyItemMeta(int ci, double st, double en, String lbl, boolean wide, boolean resolvePrefs) {
+        clipIdx = ci;
+        startSec = st;
+        label = (lbl != null) ? lbl : "UMD Video";
+        forceWidescreen = wide;
+        clipDurationSec = UmdNative.getClipDurationSec(clipIdx);
+        if (en <= startSec + 0.5 || en > clipDurationSec + 1.0) {
+            endSec = clipDurationSec;
+        } else {
+            endSec = en;
+        }
+        viewDurationSec = Math.max(0.1, endSec - startSec);
+        audioTracks = UmdNative.getClipAudioTracks(clipIdx);
+        subTracks = UmdNative.getClipSubTracks(clipIdx);
+        if (resolvePrefs) {
+            audioSubId = -1;
+            if (audioTracks.length > 0) {
+                int ai = Math.max(0, Math.min(prefAudioIdx, audioTracks.length - 1));
+                audioSubId = subIdOf(audioTracks[ai]);
+            }
+            subSubId = -1;
+            if (prefSubIdx >= 0 && prefSubIdx < subTracks.length) {
+                subSubId = subIdOf(subTracks[prefSubIdx]);
+            }
+        }
+        currentPtsSec = startSec;
+    }
+
+    private void advanceSequenceItem(int nextPos) {
+        if (isFinishing() || seqClipIdx == null || nextPos < 0 || nextPos >= seqClipIdx.length) {
+            if (!isFinishing()) finish();
+            return;
+        }
+        stopPipeline();
+        clearSubtitlesOnUi();
+        seqPos = nextPos;
+        applyItemMeta(seqClipIdx[seqPos],
+                seqStartSec != null ? seqStartSec[seqPos] : 0.0,
+                seqEndSec != null ? seqEndSec[seqPos] : -1.0,
+                seqLabels != null ? seqLabels[seqPos] : "UMD Video",
+                seqWidescreen != null && seqWidescreen[seqPos],
+                true);
+        Log.i(TAG, "Sequence advancing to [" + seqPos + "/" + seqClipIdx.length + "] " + label
+                + " clip=" + clipIdx + " " + startSec + ".." + endSec);
+
+        titleTv.setText("  " + label);
+        boolean showAudioBtn = audioTracks.length > 1;
+        boolean showSubBtn = subTracks.length > 0;
+        audioBtn.setVisibility(showAudioBtn ? View.VISIBLE : View.GONE);
+        subBtn.setVisibility(showSubBtn ? View.VISIBLE : View.GONE);
+        if (audioSubSpacer != null) {
+            audioSubSpacer.setVisibility((showAudioBtn && showSubBtn) ? View.VISIBLE : View.GONE);
+        }
+        updateTrackButtons();
+        seekBar.setProgress(0);
+        timeTv.setText(fmtTime(0) + " / " + fmtTime(viewDurationSec));
+
+        Surface s = surfaceView.getHolder().getSurface();
+        if (s != null && s.isValid()) {
+            startPipeline(s);
+        } else {
+            finish();
+        }
+    }
+
     private void finishPlaybackOnce() {
         if (finishTriggered.compareAndSet(false, true)) {
             running.set(false);
             uiHandler.post(() -> {
-                if (!isFinishing()) finish();
+                if (isFinishing()) return;
+                if (seqClipIdx != null && seqPos + 1 < seqClipIdx.length) {
+                    advanceSequenceItem(seqPos + 1);
+                } else {
+                    finish();
+                }
             });
         }
     }
