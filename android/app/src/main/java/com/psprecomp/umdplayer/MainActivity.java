@@ -1775,10 +1775,13 @@ public class MainActivity extends Activity {
 
     private String subCodeForDisplay(String entry, int subIndex) {
         int colon = entry.indexOf(':');
-        String code = (colon >= 0) ? entry.substring(colon + 1) : entry;
-        /* Some UMD Video releases tag the first Chinese subtitle track as "ja". */
-        if (subIndex == 0 && "ja".equals(code)) return "cn";
-        return code;
+        return (colon >= 0) ? entry.substring(colon + 1) : entry;
+    }
+
+    private boolean isHiddenSubTrack(String entry, int subIndex) {
+        if (!isTomAndJerryVol1()) return false;
+        /* Tom & Jerry Vol. 1 (NFPA-64829): first "ja" subtitle is a duplicate of the Japanese track. */
+        return subIndex == 0 && "ja".equals(subCodeForDisplay(entry, subIndex));
     }
 
     private String langLabel(String code) {
@@ -2022,10 +2025,13 @@ public class MainActivity extends Activity {
                 selSubIdx = -1;
                 renderCurrentScreen();
             }));
+            int subDisplayNum = 1;
             for (int i = 0; i < sub.length; i++) {
+                if (isHiddenSubTrack(sub[i], i)) continue;
                 final int si = i;
+                final int shown = subDisplayNum++;
                 String code = subCodeForDisplay(sub[i], i);
-                body.addView(makeChoiceRow("Sub " + (i + 1) + ": " + langLabel(code),
+                body.addView(makeChoiceRow("Sub " + shown + ": " + langLabel(code),
                         selSubIdx == i, v -> {
                             selSubIdx = si;
                             renderCurrentScreen();

@@ -4,6 +4,28 @@ An experimental **PSP UMD Video & UMD Music** player for Android built using [ps
 
 ---
 
+## Screenshots
+
+*Captured from personal testing on Android:*
+
+### Home Screen
+
+![Home screen showing トム&ジェリー Vol.1 artwork, top-right controls, and floating glass dock](screenshots/main_screen.jpg)
+
+Full-bleed `PIC1.PNG` background artwork, title metadata, top-right **Episodes**, **About**, and **UMDPlayer** pills, and the floating glass dock (**Import ISO**, **Play Movie**, **Library**).
+
+### Library
+
+![Library screen showing categorized UMD Video and UMD Music shelves](screenshots/library_screen.jpg)
+
+Categorized **UMD Video** and **UMD Music** shelves with catalog badges, selection indicator, **+ Import ISO**, and `Tap to select • Hold to delete`.
+
+### Episodes & Disc Menu
+
+![Episodes screen showing mapped episode list with durations and Audio & Subs / RCO Art tabs](screenshots/playlist_screen.jpg)
+
+Mapped episode list with durations alongside the **Audio & Subs** and **RCO Art** tabs.
+
 ## Features
 
 - **Zero-dependency C11 UMD Video / UMD Music core** (`include/psprecomp/umd_video.h`, `src/umd_video.c`)
@@ -32,7 +54,7 @@ An experimental **PSP UMD Video & UMD Music** player for Android built using [ps
 
 | Title | ID / Folder | Type | Highlights |
 | --- | --- | --- | --- |
-| **Tom & Jerry Volume 1 (Japan)** (`トム&ジェリー Vol.1`) | `NFPA-64829` | UMD Video | 720×480 PAFF H.264, `ATRAC3+` (`ja`, `en`), 3 PNG sub tracks (first `ja` mapped as `cn`), 14 mapped episodes, `JA100000.RCO` (64 PNGs) |
+| **Tom & Jerry Volume 1 (Japan)** (`トム&ジェリー Vol.1`) | `NFPA-64829` | UMD Video | 720×480 PAFF H.264, `ATRAC3+` (`ja`, `en`), 2 PNG sub tracks (`en`, `ja`; duplicate first `ja` hidden), 14 mapped episodes, `JA100000.RCO` (64 PNGs) |
 | **SpongeBob SquarePants Season 1 Volume 1** | `Sponge_Bob` | UMD Video | 10 mapped episodes (`Reef Blower`–`Home Sweet Pineapple`), gapless looping `SND0.AT3` (`44.1 kHz` stereo, `smpl` loop) |
 | **Hannah Montana Bonus Content** *(experimental)* | `HannahMontana` | UMD Video | 3 mapped episodes, single-track/no-sub UI cleanup, `EN100000.RCO` |
 | **History of BoA (Korea)** | `UMKA-10003` | UMD Music | `PARAM.SFO` `MUSIC_VIDEO = 1`, Korean audio (`ko`) + English subs (`en`), 6 main tracks (Parts 1 & 2, Special Features, Intro/Credits) |

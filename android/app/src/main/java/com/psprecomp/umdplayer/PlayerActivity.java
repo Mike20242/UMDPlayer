@@ -567,16 +567,22 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         return (colon >= 0) ? entry.substring(colon + 1) : entry;
     }
 
+    private boolean isHiddenSubTrack(int idx) {
+        if (idx < 0 || idx >= subTracks.length) return false;
+        String id = UmdNative.getDiscId();
+        boolean isTj = (id != null && "NFPA-64829".equals(id.trim()));
+        return isTj && idx == 0 && "ja".equals(langOf(subTracks[0]));
+    }
+
     private void updateTrackButtons() {
         String aLbl = "Audio: —";
         for (String t : audioTracks) if (subIdOf(t) == audioSubId) aLbl = "Audio: " + langOf(t);
         String sLbl = "Sub: Off";
         for (int i = 0; i < subTracks.length; i++) {
+            if (isHiddenSubTrack(i)) continue;
             String t = subTracks[i];
             if (subIdOf(t) == subSubId) {
-                String code = langOf(t);
-                if (i == 0 && "ja".equals(code)) code = "cn";
-                sLbl = "Sub: " + code;
+                sLbl = "Sub: " + langOf(t);
                 break;
             }
         }
@@ -596,14 +602,17 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
     private void cycleSub() {
         if (subTracks.length == 0) return;
-        if (subSubId < 0) {
-            subSubId = subIdOf(subTracks[0]);
-        } else {
-            int cur = -1;
-            for (int i = 0; i < subTracks.length; i++) if (subIdOf(subTracks[i]) == subSubId) cur = i;
-            if (cur + 1 < subTracks.length) subSubId = subIdOf(subTracks[cur + 1]);
-            else subSubId = -1;
+        int cur = -1;
+        if (subSubId >= 0) {
+            for (int i = 0; i < subTracks.length; i++) {
+                if (subIdOf(subTracks[i]) == subSubId) { cur = i; break; }
+            }
         }
+        int next = -1;
+        for (int i = cur + 1; i < subTracks.length; i++) {
+            if (!isHiddenSubTrack(i)) { next = i; break; }
+        }
+        subSubId = (next >= 0) ? subIdOf(subTracks[next]) : -1;
         clearSubtitlesOnUi();
         trackChangePending = true;
         updateTrackButtons();
