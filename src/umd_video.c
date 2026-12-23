@@ -1074,7 +1074,11 @@ int umd_disc_open_dir(const char *dir_path, umd_disc *out,
                 char full[1400];
                 snprintf(full, sizeof(full), "%s/%s", clp_dir, de->d_name);
                 b = read_whole_file(full, &sz);
-                if (b) { umd_parse_clp(b, sz, &out->clips[ci]); free(b); }
+                if (b) {
+                    out->clips[ci].clp_size = (uint32_t)sz;
+                    umd_parse_clp(b, sz, &out->clips[ci]);
+                    free(b);
+                }
             }
         }
         closedir(cd);

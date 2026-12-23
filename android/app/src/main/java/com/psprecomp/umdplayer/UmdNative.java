@@ -38,6 +38,10 @@ public final class UmdNative {
     public static native int      getMainClipIndex();
     public static native String   getClipName(int clipIdx);
     public static native double   getClipDurationSec(int clipIdx);
+    public static native long     getClipMpsSize(int clipIdx);
+    public static native long     getClipClpSize(int clipIdx);
+    public static native int      getClipEpCount(int clipIdx);
+    public static native String[] getClipStreams(int clipIdx);
     public static native String[] getClipAudioTracks(int clipIdx);
     public static native String[] getClipSubTracks(int clipIdx);
 
@@ -86,6 +90,11 @@ public final class UmdNative {
      * Return an ARGB8888 rainbow color from the Rust-PSP color wheel.
      */
     public static native int      getEasterEggColor(int step);
+
+    /**
+     * Synthesize the seamless ambient stereo credits music loop (interleaved S16 PCM L/R).
+     */
+    public static native short[]  synthCreditsMusic(int numFrames, int sampleRate);
 
     /**
      * Decode a RIFF/WAVE ATRAC3+ SND0.AT3 file into a loop-trimmed stereo S16 PCM array.

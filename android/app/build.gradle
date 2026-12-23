@@ -2,6 +2,40 @@ plugins {
     id 'com.android.application'
 }
 
+def gitCmd = { String... args ->
+    try {
+        def p = new ProcessBuilder(['git'] + args.toList())
+                .directory(rootDir.parentFile)
+                .redirectErrorStream(true)
+                .start()
+        def out = p.inputStream.getText('UTF-8').trim()
+        return p.waitFor() == 0 ? out : ''
+    } catch (Exception ignored) {
+        return ''
+    }
+}
+
+def computeVersionCode = {
+    def count = gitCmd('rev-list', '--count', 'HEAD')
+    return count.isInteger() ? count.toInteger() : 1
+}
+
+def computeVersionName = {
+    def desc = gitCmd('describe', '--tags', '--long', '--abbrev=7')
+    // e.g. "0.6-2-g137b80e" -> "0.6.2-exp" (and "0.6-0-g..." -> "0.6.0-exp")
+    if (desc) {
+        def m = (desc =~ /^v?(\d+\.\d+)(?:\.(\d+))?-(\d+)-g([0-9a-f]+)$/)
+        if (m.matches()) {
+            def majorMinor = m.group(1)
+            def ahead = m.group(3).toInteger()
+            def basePatch = m.group(2) ? m.group(2).toInteger() : 0
+            return "${majorMinor}.${basePatch + ahead}-exp"
+        }
+    }
+    def cnt = computeVersionCode()
+    return "0.${cnt}.0-exp"
+}
+
 android {
     namespace 'com.psprecomp.umdplayer'
     compileSdk 35
@@ -11,8 +45,8 @@ android {
         applicationId 'com.psprecomp.umdplayer'
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName '0.1.0-exp'
+        versionCode computeVersionCode()
+        versionName computeVersionName()
 
         ndk {
             abiFilters 'arm64-v8a'

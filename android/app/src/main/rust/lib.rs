@@ -6,6 +6,7 @@
 pub mod psp_compat;
 pub mod umd_splash;
 pub mod umd_easter_egg;
+pub mod umd_credits;
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {

@@ -27,6 +27,7 @@ set(UMD_RUST_SRCS
     "${UMD_RUST_DIR}/psp_compat.rs"
     "${UMD_RUST_DIR}/umd_splash.rs"
     "${UMD_RUST_DIR}/umd_easter_egg.rs"
+    "${UMD_RUST_DIR}/umd_credits.rs"
 )
 
 add_custom_command(

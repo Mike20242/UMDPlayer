@@ -24,6 +24,7 @@ extern void     umd_splash_render(uint8_t *out_rgba, size_t len, float time_sec)
 extern void     umd_splash_synth_audio(int16_t *out_pcm, size_t num_frames, uint32_t sample_rate);
 extern void     umd_easter_egg_fanfare(int16_t *out_pcm, size_t num_frames, uint32_t sample_rate);
 extern uint32_t umd_easter_egg_color(uint8_t step);
+extern void     umd_credits_synth_music(int16_t *out_pcm, size_t num_frames, uint32_t sample_rate);
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -481,6 +482,71 @@ Java_com_psprecomp_umdplayer_UmdNative_getClipName(JNIEnv *env, jclass clazz, ji
     jstring r = (*env)->NewStringUTF(env, s);
     pthread_mutex_unlock(&g_mu);
     return r;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getClipMpsSize(JNIEnv *env, jclass clazz, jint clipIdx) {
+    (void)env; (void)clazz;
+    jlong sz = 0;
+    pthread_mutex_lock(&g_mu);
+    if (g_disc_loaded && clipIdx >= 0 && clipIdx < g_disc.n_clips)
+        sz = (jlong)g_disc.clips[clipIdx].mps_size;
+    pthread_mutex_unlock(&g_mu);
+    return sz;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getClipClpSize(JNIEnv *env, jclass clazz, jint clipIdx) {
+    (void)env; (void)clazz;
+    jlong sz = 0;
+    pthread_mutex_lock(&g_mu);
+    if (g_disc_loaded && clipIdx >= 0 && clipIdx < g_disc.n_clips)
+        sz = (jlong)g_disc.clips[clipIdx].clp_size;
+    pthread_mutex_unlock(&g_mu);
+    return sz;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getClipEpCount(JNIEnv *env, jclass clazz, jint clipIdx) {
+    (void)env; (void)clazz;
+    jint n = 0;
+    pthread_mutex_lock(&g_mu);
+    if (g_disc_loaded && clipIdx >= 0 && clipIdx < g_disc.n_clips)
+        n = (jint)g_disc.clips[clipIdx].n_ep;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_getClipStreams(JNIEnv *env, jclass clazz, jint clipIdx) {
+    (void)clazz;
+    jclass strCls = (*env)->FindClass(env, "java/lang/String");
+    pthread_mutex_lock(&g_mu);
+    if (!g_disc_loaded || clipIdx < 0 || clipIdx >= g_disc.n_clips) {
+        pthread_mutex_unlock(&g_mu);
+        return (*env)->NewObjectArray(env, 0, strCls, NULL);
+    }
+    const umd_clip *c = &g_disc.clips[clipIdx];
+    jobjectArray arr = (*env)->NewObjectArray(env, c->n_streams, strCls, NULL);
+    for (int i = 0; i < c->n_streams; i++) {
+        const umd_stream_desc *sd = &c->streams[i];
+        const char *kind = (sd->kind == UMD_STREAM_VIDEO) ? "video"
+                         : (sd->kind == UMD_STREAM_AUDIO) ? "audio"
+                         : (sd->kind == UMD_STREAM_SUB)   ? "sub"
+                         : "other";
+        char buf[64];
+        snprintf(buf, sizeof buf, "%u:%u:%s:%s:%x",
+                 (unsigned)sd->stream_id,
+                 (unsigned)sd->sub_id,
+                 kind,
+                 sd->lang[0] ? sd->lang : "und",
+                 (unsigned)sd->codec_info);
+        jstring s = (*env)->NewStringUTF(env, buf);
+        (*env)->SetObjectArrayElement(env, arr, i, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return arr;
 }
 
 JNIEXPORT jobjectArray JNICALL
@@ -1015,6 +1081,29 @@ JNIEXPORT jint JNICALL
 Java_com_psprecomp_umdplayer_UmdNative_getEasterEggColor(JNIEnv *env, jclass clazz, jint step) {
     (void)env; (void)clazz;
     return (jint)umd_easter_egg_color((uint8_t)(step & 0xFF));
+}
+
+/* ---- Rust ambient credits music loop (About screen) --------------------- */
+
+JNIEXPORT jshortArray JNICALL
+Java_com_psprecomp_umdplayer_UmdNative_synthCreditsMusic(JNIEnv *env, jclass clazz,
+                                                         jint numFrames, jint sampleRate) {
+    (void)clazz;
+    if (numFrames <= 0 || numFrames > 1440000 || sampleRate < 8000 || sampleRate > 96000) {
+        return NULL;
+    }
+    size_t nsamples = (size_t)numFrames * 2u;
+    int16_t *pcm = (int16_t *)malloc(nsamples * sizeof(int16_t));
+    if (!pcm) return NULL;
+
+    umd_credits_synth_music(pcm, (size_t)numFrames, (uint32_t)sampleRate);
+
+    jshortArray arr = (*env)->NewShortArray(env, (jsize)nsamples);
+    if (arr) {
+        (*env)->SetShortArrayRegion(env, arr, 0, (jsize)nsamples, (const jshort *)pcm);
+    }
+    free(pcm);
+    return arr;
 }
 
 /* ---- Loopable RIFF/WAVE ATRAC3+ (SND0.AT3) decoder -------------------- */
