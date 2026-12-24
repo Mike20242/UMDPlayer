@@ -1,6 +1,6 @@
 # UMDPlayer
 
-An experimental **PSP UMD Video & UMD Music** player for Android built using [psprecomp](https://github.com/sp00nznet/psprecomp), powered by a zero-dependency C11 container parser/demuxer and pure-Rust startup effects.
+A **PSP UMD Video & UMD Music** player for Android built using [psprecomp](https://github.com/sp00nznet/psprecomp), powered by a zero-dependency C11 container parser/demuxer and pure-Rust startup effects.
 
 ---
 
@@ -56,7 +56,7 @@ Mapped episode list with durations alongside the **Audio & Subs** and **RCO Art*
 | --- | --- | --- | --- |
 | **Tom & Jerry Volume 1 (Japan)** (`トム&ジェリー Vol.1`) | `NFPA-64829` | UMD Video | 720×480 PAFF H.264, `ATRAC3+` (`ja`, `en`), 2 PNG sub tracks (`en`, `ja`; duplicate first `ja` hidden), 14 mapped episodes, `JA100000.RCO` (64 PNGs) |
 | **SpongeBob SquarePants Season 1 Volume 1** | `Sponge_Bob` | UMD Video | 10 mapped episodes (`Reef Blower`–`Home Sweet Pineapple`), gapless looping `SND0.AT3` (`44.1 kHz` stereo, `smpl` loop) |
-| **Hannah Montana Bonus Content** *(experimental)* | `HannahMontana` | UMD Video | 3 mapped episodes, single-track/no-sub UI cleanup, `EN100000.RCO` |
+| **Hannah Montana Bonus Content** | `HannahMontana` | UMD Video | 3 mapped episodes, single-track/no-sub UI cleanup, `EN100000.RCO` |
 | **History of BoA (Korea)** | `UMKA-10003` | UMD Music | `PARAM.SFO` `MUSIC_VIDEO = 1`, Korean audio (`ko`) + English subs (`en`), 6 main tracks (Parts 1 & 2, Special Features, Intro/Credits) |
 
 ## Quick Start

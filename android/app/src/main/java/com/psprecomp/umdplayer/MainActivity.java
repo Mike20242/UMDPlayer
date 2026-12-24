@@ -97,7 +97,7 @@ public class MainActivity extends Activity {
     private boolean discLoaded = false;
     private Screen currentScreen = Screen.HOME;
     private Screen discMenuReturn = Screen.HOME;
-    private int activeTab = 0; // 0=Playlists, 1=Episodes, 2=Audio/Subs, 3=RCO Art
+    private int activeTab = 0; // 0=Playlists, 1=Episodes, 2=Audio/Subs
     private int selAudioIdx = 0;
     private int selSubIdx = -1;
     private final AtomicBoolean extracting = new AtomicBoolean(false);
@@ -202,8 +202,9 @@ public class MainActivity extends Activity {
         pauseSnd0Loop();
         stopFanfare();
         if (creditsAnimator != null) {
-            creditsAnimator.cancel();
+            android.animation.ValueAnimator old = creditsAnimator;
             creditsAnimator = null;
+            old.cancel();
         }
         stopCreditsMusic();
     }
@@ -221,8 +222,9 @@ public class MainActivity extends Activity {
         uiHandler.removeCallbacks(restoreSnd0Vol);
         uiHandler.removeCallbacks(rainbowTick);
         if (creditsAnimator != null) {
-            creditsAnimator.cancel();
+            android.animation.ValueAnimator old = creditsAnimator;
             creditsAnimator = null;
+            old.cancel();
         }
         releaseSnd0Loop();
         stopFanfare();
@@ -585,7 +587,7 @@ public class MainActivity extends Activity {
             String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (vn != null && !vn.isEmpty()) return vn;
         } catch (Throwable ignored) {}
-        return "0.1.0-exp";
+        return "0.7";
     }
 
     private void startCreditsMusic() {
@@ -669,8 +671,9 @@ public class MainActivity extends Activity {
 
     private void closeCreditsScreen() {
         if (creditsAnimator != null) {
-            creditsAnimator.cancel();
+            android.animation.ValueAnimator old = creditsAnimator;
             creditsAnimator = null;
+            old.cancel();
         }
         stopCreditsMusic();
         if (creditsOverlay != null) {
@@ -795,7 +798,7 @@ public class MainActivity extends Activity {
         col.addView(verTv, vlp);
 
         TextView tagTv = new TextView(this);
-        tagTv.setText("An Experimental PSP UMD Video & UMD Music Player");
+        tagTv.setText("A PSP UMD Video & UMD Music Player for Android");
         tagTv.setTextColor(Color.parseColor("#DCE6F5"));
         tagTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         tagTv.setGravity(Gravity.CENTER);
@@ -826,7 +829,7 @@ public class MainActivity extends Activity {
                 "UMD Video  •  UMD Music",
                 "ISO9660 import & folder extraction  •  Categorized Library\n"
                         + "PLAYLIST.UMD, CLIPINF/*.CLP & EP-map keyframe seeking\n"
-                        + "PNG subtitle overlays  •  RCO texture browser  •  Hold item for .MPS info");
+                        + "PNG subtitle overlays  •  Hold item for .MPS info");
 
         addCreditsDivider(col);
 
@@ -928,7 +931,7 @@ public class MainActivity extends Activity {
                 public void onAnimationEnd(android.animation.Animator animation) {
                     if (creditsAnimator != animation) return;
                     creditsAnimator = null;
-                    stopCreditsMusic();
+                    closeCreditsScreen();
                 }
             });
             creditsAnimator = anim;
@@ -1620,7 +1623,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-    /* ---- Screen 3: Disc Menu (Playlists / Episodes / Audio / RCO) --------- */
+    /* ---- Screen 3: Disc Menu (Playlists / Episodes / Audio) --------------- */
 
     private String fmtTime(double sec) {
         if (sec < 0) sec = 0;
@@ -2382,12 +2385,10 @@ public class MainActivity extends Activity {
         boolean showPlaylists = !isTomAndJerryVol1();
         boolean showEpisodes = !isSpongeBobMovie() && hasSplitEpisodesTab();
         boolean showAudioSubs = !isSpongeBobMovie() && hasAudioOrSubsTab();
-        boolean showRcoArt = !isSpongeBobMovie();
         if (isSpongeBobMovie()) activeTab = 0;
-        if (!showPlaylists && activeTab == 0) activeTab = showEpisodes ? 1 : (showAudioSubs ? 2 : 3);
-        if (!showEpisodes && activeTab == 1) activeTab = showPlaylists ? 0 : (showAudioSubs ? 2 : 3);
-        if (!showAudioSubs && activeTab == 2) activeTab = showPlaylists ? 0 : (showEpisodes ? 1 : 3);
-        if (!showRcoArt && activeTab == 3) activeTab = 0;
+        if (!showPlaylists && activeTab == 0) activeTab = showEpisodes ? 1 : (showAudioSubs ? 2 : 0);
+        if (!showEpisodes && activeTab == 1) activeTab = showPlaylists ? 0 : (showAudioSubs ? 2 : 0);
+        if (!showAudioSubs && activeTab == 2) activeTab = showPlaylists ? 0 : (showEpisodes ? 1 : 0);
 
         List<String> tabNames = new ArrayList<>();
         List<Integer> tabIds = new ArrayList<>();
@@ -2405,9 +2406,6 @@ public class MainActivity extends Activity {
         }
         if (showAudioSubs) {
             tabNames.add("Audio & Subs"); tabIds.add(2);
-        }
-        if (showRcoArt) {
-            tabNames.add("RCO Art");      tabIds.add(3);
         }
 
         LinearLayout tabs = new LinearLayout(this);
@@ -2572,43 +2570,6 @@ public class MainActivity extends Activity {
                             renderCurrentScreen();
                         }));
             }
-        } else {
-            int rn = UmdNative.getRcoImageCount();
-            body.addView(makeSectionHeader(UmdNative.getRcoName() + " (" + rn + " PNG textures)"));
-            GridLayout grid = new GridLayout(this);
-            grid.setColumnCount(3);
-            for (int i = 0; i < rn; i++) {
-                byte[] png = UmdNative.getRcoImagePng(i);
-                LinearLayout tile = new LinearLayout(this);
-                tile.setOrientation(LinearLayout.VERTICAL);
-                tile.setGravity(Gravity.CENTER);
-                tile.setBackground(roundBg(COL_CARD, COL_BORDER, 10));
-                tile.setPadding(dp(8), dp(8), dp(8), dp(6));
-
-                if (png != null) {
-                    Bitmap bm = BitmapFactory.decodeByteArray(png, 0, png.length);
-                    if (bm != null) {
-                        ImageView iv = new ImageView(this);
-                        iv.setImageBitmap(bm);
-                        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                        tile.addView(iv, new LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
-                    }
-                }
-                TextView lbl = new TextView(this);
-                lbl.setText(UmdNative.getRcoImageName(i));
-                lbl.setTextColor(COL_MUTED);
-                lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-                lbl.setGravity(Gravity.CENTER);
-                tile.addView(lbl);
-
-                GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
-                glp.width = 0;
-                glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
-                glp.setMargins(dp(4), dp(4), dp(4), dp(4));
-                grid.addView(tile, glp);
-            }
-            body.addView(grid);
         }
 
         sv.addView(body);

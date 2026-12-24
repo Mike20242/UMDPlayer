@@ -1,4 +1,4 @@
-/* JNI bridge for experimental Android UMDPlayer.
+/* JNI bridge for Android UMDPlayer.
  *
  * Uses psprecomp's zero-dep C11 UMD Video parser/demuxer (src/umd_video.c)
  * + minimal LGPL libavcodec_atrac3p.so for ATRAC3+ -> S16 PCM decoding.

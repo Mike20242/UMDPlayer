@@ -22,18 +22,21 @@ def computeVersionCode = {
 
 def computeVersionName = {
     def desc = gitCmd('describe', '--tags', '--long', '--abbrev=7')
-    // e.g. "0.6-2-g137b80e" -> "0.6.2-exp" (and "0.6-0-g..." -> "0.6.0-exp")
+    // Prefer tags >= 0.7; otherwise use the official 0.7 release line.
     if (desc) {
-        def m = (desc =~ /^v?(\d+\.\d+)(?:\.(\d+))?-(\d+)-g([0-9a-f]+)$/)
+        def m = (desc =~ /^v?(\d+)\.(\d+)(?:\.(\d+))?-(\d+)-g([0-9a-f]+)$/)
         if (m.matches()) {
-            def majorMinor = m.group(1)
-            def ahead = m.group(3).toInteger()
-            def basePatch = m.group(2) ? m.group(2).toInteger() : 0
-            return "${majorMinor}.${basePatch + ahead}-exp"
+            int maj = m.group(1).toInteger()
+            int min = m.group(2).toInteger()
+            int patch = m.group(3) ? m.group(3).toInteger() : 0
+            int ahead = m.group(4).toInteger()
+            if (maj > 0 || min >= 7) {
+                int p = patch + ahead
+                return p == 0 ? "${maj}.${min}" : "${maj}.${min}.${p}"
+            }
         }
     }
-    def cnt = computeVersionCode()
-    return "0.${cnt}.0-exp"
+    return '0.7'
 }
 
 android {
