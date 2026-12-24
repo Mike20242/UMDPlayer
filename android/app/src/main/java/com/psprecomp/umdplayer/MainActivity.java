@@ -1161,6 +1161,10 @@ public class MainActivity extends Activity {
             if (isTomAndJerryVol1()) {
                 subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Episodes%s",
                         UmdNative.getDiscId().trim(), kindLabel, countSplitEpisodes(), sndTag));
+            } else if (isSpongeBobMovie()) {
+                int chCount = countSpongeBobMovieChapters();
+                subTv.setText(String.format(Locale.US, "%s  •  %s  •  %d Chapters%s",
+                        UmdNative.getDiscId().trim(), kindLabel, chCount > 0 ? chCount : 14, sndTag));
             } else if (isMilkyAndDuo()) {
                 subTv.setText(String.format(Locale.US, "%s  •  %s  •  2 Sides%s",
                         UmdNative.getDiscId().trim(), kindLabel, sndTag));
@@ -1197,7 +1201,7 @@ public class MainActivity extends Activity {
         if (discLoaded) {
             TextView menuBtn = new TextView(this);
             String menuLabel;
-            if (isMilkyAndDuo()) {
+            if (isMilkyAndDuo() || isSpongeBobMovie()) {
                 menuLabel = "Chapters";
             } else if (isSpongeBobVol1() || isHannahMontanaBonus() || isTomAndJerryVol1()) {
                 menuLabel = "Episodes";
@@ -1509,15 +1513,31 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
+    private boolean isSeriesEntry(DiscEntry e) {
+        String id = (e.catalogId != null) ? e.catalogId : "";
+        String t = (e.title != null) ? e.title : "";
+        String dir = (e.dirPath != null) ? e.dirPath : "";
+        if (dir.endsWith("HannahMontana") || id.contains("Hannah Montana") || t.contains("Hannah Montana"))
+            return true;
+        if (id.contains("NFPA-64829") || dir.endsWith("NFPA-64829") || t.contains("トム&ジェリー"))
+            return true;
+        if (dir.endsWith("Sponge_Bob") || id.equals("Sponge_Bob")
+                || (t.contains("SpongeBob") && !t.contains("Movie") && !dir.endsWith("TheSpongeBobSquarePants")))
+            return true;
+        return false;
+    }
+
     private void renderLibraryScreen() {
         root.removeAllViews();
         addHeroBackdrop(true);
 
-        List<DiscEntry> videos = new ArrayList<>();
+        List<DiscEntry> movies = new ArrayList<>();
+        List<DiscEntry> series = new ArrayList<>();
         List<DiscEntry> music = new ArrayList<>();
         for (DiscEntry e : library) {
             if (e.isAudio) music.add(e);
-            else videos.add(e);
+            else if (isSeriesEntry(e)) series.add(e);
+            else movies.add(e);
         }
 
         LinearLayout page = new LinearLayout(this);
@@ -1555,8 +1575,8 @@ public class MainActivity extends Activity {
         titleCol.addView(hTitle);
 
         TextView hSub = new TextView(this);
-        hSub.setText(String.format(Locale.US, "%d Video  •  %d Music  •  Tap to select  •  Hold to delete",
-                videos.size(), music.size()));
+        hSub.setText(String.format(Locale.US, "%d Movies  •  %d Series  •  %d Music  •  Tap to select  •  Hold to delete",
+                movies.size(), series.size(), music.size()));
         hSub.setTextColor(COL_MUTED);
         hSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         titleCol.addView(hSub);
@@ -1570,9 +1590,23 @@ public class MainActivity extends Activity {
         sections.setOrientation(LinearLayout.VERTICAL);
         sections.setPadding(0, dp(2), 0, dp(22));
 
-        addLibrarySection(sections, "UMD Video", "Movies & TV discs",
-                Color.parseColor("#3B8BFF"), videos,
-                "No UMD Video ISOs imported yet. Use Import ISO on Home to add one.");
+        // UMD Video group header
+        TextView videoGroupLbl = new TextView(this);
+        videoGroupLbl.setText("UMD VIDEO");
+        videoGroupLbl.setTextColor(Color.parseColor("#93C5FD"));
+        videoGroupLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        videoGroupLbl.setTypeface(Typeface.DEFAULT_BOLD);
+        videoGroupLbl.setLetterSpacing(0.14f);
+        videoGroupLbl.setPadding(dp(28), dp(10), dp(28), dp(2));
+        sections.addView(videoGroupLbl);
+
+        addLibrarySection(sections, "Movies", "Feature films & specials",
+                Color.parseColor("#3B8BFF"), movies,
+                "No UMD Video movies imported yet. Use Import ISO on Home to add one.");
+
+        addLibrarySection(sections, "Series", "TV shows & episodic discs",
+                Color.parseColor("#F59E0B"), series,
+                "No UMD Video series imported yet. Use Import ISO on Home to add one.");
 
         addLibrarySection(sections, "UMD Music", "Korean & Japanese UMD Music discs",
                 Color.parseColor("#A855F7"), music,
@@ -1636,7 +1670,73 @@ public class MainActivity extends Activity {
         return "NFPA-64829".equals(UmdNative.getDiscId());
     }
 
+    private boolean isSpongeBobMovie() {
+        String id = UmdNative.getDiscId();
+        String title = UmdNative.getTitle();
+        return (selectedDir != null && selectedDir.endsWith("TheSpongeBobSquarePants"))
+                || (id != null && id.trim().contains("TheSpongeBobSquarePants"))
+                || (title != null && title.contains("SpongeBob") && title.contains("Movie"));
+    }
+
+    private boolean isSpongeBobMovieHiddenPlaylist(String raw) {
+        if (raw == null) return true;
+        String low = raw.toLowerCase(Locale.US);
+        return low.contains("menuvideo") || low.contains("dummy") || low.equals("1_blk");
+    }
+
+    private int findSpongeBobMovieTitlePlaylist() {
+        int n = UmdNative.getPlaylistCount();
+        for (int i = 0; i < n; i++) {
+            String nm = UmdNative.getPlaylistName(i);
+            if ("1_Title".equalsIgnoreCase(nm) || "Title".equalsIgnoreCase(nm)
+                    || (nm.toLowerCase(Locale.US).contains("title") && !isSpongeBobMovieHiddenPlaylist(nm))) {
+                return i;
+            }
+        }
+        int best = -1;
+        double bestDur = -1.0;
+        for (int i = 0; i < n; i++) {
+            String raw = UmdNative.getPlaylistName(i);
+            if (isSpongeBobMovieHiddenPlaylist(raw)) continue;
+            int ci = UmdNative.getPlaylistClipIndex(i);
+            if (ci < 0) continue;
+            double d = UmdNative.getPlaylistDurationSec(i);
+            if (d < 0.5) d = UmdNative.getClipDurationSec(ci);
+            if (d > bestDur) { bestDur = d; best = i; }
+        }
+        return best;
+    }
+
+    private int countSpongeBobMovieChapters() {
+        int ti = findSpongeBobMovieTitlePlaylist();
+        if (ti >= 0) {
+            int mc = UmdNative.getPlaylistMarkCount(ti);
+            if (mc > 0) return mc;
+        }
+        int c = 0;
+        int n = UmdNative.getPlaylistCount();
+        for (int i = 0; i < n; i++) {
+            String raw = UmdNative.getPlaylistName(i);
+            if (isSpongeBobMovieHiddenPlaylist(raw)) continue;
+            if ("Title".equalsIgnoreCase(raw)) continue;
+            if (UmdNative.getPlaylistClipIndex(i) >= 0) c++;
+        }
+        return c;
+    }
+
+    private int resolveDefaultSubIdxForClip(int clipIdx) {
+        if (!isSpongeBobMovie()) return selSubIdx;
+        if (clipIdx < 0) return selSubIdx;
+        String[] sub = UmdNative.getClipSubTracks(clipIdx);
+        if (sub.length == 0) return -1;
+        for (int i = 0; i < sub.length; i++) {
+            if ("en".equals(subCodeForDisplay(sub[i], i))) return i;
+        }
+        return 0;
+    }
+
     private boolean isSpongeBobVol1() {
+        if (isSpongeBobMovie()) return false;
         String id = UmdNative.getDiscId();
         String title = UmdNative.getTitle();
         return "Sponge_Bob".equals(id)
@@ -1697,6 +1797,7 @@ public class MainActivity extends Activity {
             String raw = UmdNative.getPlaylistName(i);
             if (raw.contains("_Ep") || raw.equals("1_Blk")) continue;
             if (isTomAndJerryVol1() && raw.equals("5_Still")) continue;
+            if (isSpongeBobMovie() && isSpongeBobMovieHiddenPlaylist(raw)) continue;
             if (isSpongeBobVol1() && (raw.startsWith("Credits") || raw.startsWith("Menu") || raw.startsWith("Logo"))) continue;
             if (isHannahMontanaBonus() && raw.equals("Logo")) continue;
             if (isHistoryOfBoA() && (raw.equals("movie4") || raw.equals("movie5") || raw.equals("movie6")
@@ -1986,6 +2087,7 @@ public class MainActivity extends Activity {
             String raw = UmdNative.getPlaylistName(i);
             if (raw.contains("_Ep") || raw.equals("1_Blk")) continue;
             if (isTomAndJerryVol1() && (raw.equals("5_Still") || raw.equals("4_tokuten"))) continue;
+            if (isSpongeBobMovie() && isSpongeBobMovieHiddenPlaylist(raw)) continue;
             if (isSpongeBobVol1()) {
                 if (raw.startsWith("Menu")) continue;
                 if (raw.startsWith("Logo")) { if (sbLogoIdx < 0) sbLogoIdx = i; continue; }
@@ -2064,8 +2166,11 @@ public class MainActivity extends Activity {
         it.putExtra("seqLabels", lArr);
         it.putExtra("seqWidescreen", wArr);
         it.putExtra("seqPos", 0);
+        int launchSubIdx = isSpongeBobMovie()
+                ? resolveDefaultSubIdxForClip(cArr[0])
+                : selSubIdx;
         it.putExtra("prefAudioIdx", selAudioIdx);
-        it.putExtra("prefSubIdx", selSubIdx);
+        it.putExtra("prefSubIdx", launchSubIdx);
         startActivity(it);
     }
 
@@ -2093,6 +2198,10 @@ public class MainActivity extends Activity {
         if (raw.equals("3_Main")) return "Play Full Feature";
         if (raw.equals("4_tokuten")) return "Bonus Feature (特典)";
         if (raw.equals("5_Still")) return "Still Gallery";
+        if (isSpongeBobMovie()) {
+            if (raw.equalsIgnoreCase("1_Title") || raw.equalsIgnoreCase("Title")
+                    || raw.toLowerCase(Locale.US).contains("title")) return "Full Movie";
+        }
         if (isSpongeBobVol1()) {
             if (raw.startsWith("Feature")) {
                 try {
@@ -2212,8 +2321,9 @@ public class MainActivity extends Activity {
             audioSubId = subIdOf(aud[ai]);
         }
         int subSubId = -1;
-        if (selSubIdx >= 0 && selSubIdx < sub.length) {
-            subSubId = subIdOf(sub[selSubIdx]);
+        int effectiveSubIdx = resolveDefaultSubIdxForClip(clipIdx);
+        if (effectiveSubIdx >= 0 && effectiveSubIdx < sub.length) {
+            subSubId = subIdOf(sub[effectiveSubIdx]);
         }
         Intent it = new Intent(this, PlayerActivity.class);
         it.putExtra("clipIdx", clipIdx);
@@ -2270,18 +2380,23 @@ public class MainActivity extends Activity {
         page.addView(hdr);
 
         boolean showPlaylists = !isTomAndJerryVol1();
-        boolean showEpisodes = hasSplitEpisodesTab();
-        boolean showAudioSubs = hasAudioOrSubsTab();
+        boolean showEpisodes = !isSpongeBobMovie() && hasSplitEpisodesTab();
+        boolean showAudioSubs = !isSpongeBobMovie() && hasAudioOrSubsTab();
+        boolean showRcoArt = !isSpongeBobMovie();
+        if (isSpongeBobMovie()) activeTab = 0;
         if (!showPlaylists && activeTab == 0) activeTab = showEpisodes ? 1 : (showAudioSubs ? 2 : 3);
         if (!showEpisodes && activeTab == 1) activeTab = showPlaylists ? 0 : (showAudioSubs ? 2 : 3);
         if (!showAudioSubs && activeTab == 2) activeTab = showPlaylists ? 0 : (showEpisodes ? 1 : 3);
+        if (!showRcoArt && activeTab == 3) activeTab = 0;
 
         List<String> tabNames = new ArrayList<>();
         List<Integer> tabIds = new ArrayList<>();
         if (showPlaylists) {
-            String tab0 = UmdNative.isAudioDisc()
-                    ? "Tracks"
-                    : ((isSpongeBobVol1() || isHannahMontanaBonus()) ? "Episodes" : "Playlists");
+            String tab0 = isSpongeBobMovie()
+                    ? "Chapters"
+                    : (UmdNative.isAudioDisc()
+                        ? "Tracks"
+                        : ((isSpongeBobVol1() || isHannahMontanaBonus()) ? "Episodes" : "Playlists"));
             tabNames.add(tab0);
             tabIds.add(0);
         }
@@ -2291,7 +2406,9 @@ public class MainActivity extends Activity {
         if (showAudioSubs) {
             tabNames.add("Audio & Subs"); tabIds.add(2);
         }
-        tabNames.add("RCO Art");          tabIds.add(3);
+        if (showRcoArt) {
+            tabNames.add("RCO Art");      tabIds.add(3);
+        }
 
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
@@ -2324,7 +2441,9 @@ public class MainActivity extends Activity {
         body.setPadding(dp(24), dp(4), dp(24), dp(24));
 
         if (activeTab == 0) {
-            if (isMilkyAndDuo()) {
+            if (isSpongeBobMovie()) {
+                addSpongeBobMovieSection(body);
+            } else if (isMilkyAndDuo()) {
                 addMilkyDuoSideSection(body, "Side A (Milky)", Color.parseColor("#FF5C9E"),
                         "3_Main1", "4_Special1", 13);
                 addMilkyDuoSideSection(body, "Side B (Duo)", Color.parseColor("#38BDF8"),
@@ -2497,6 +2616,82 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(page, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void addSpongeBobMovieSection(LinearLayout parent) {
+        int titleIdx = findSpongeBobMovieTitlePlaylist();
+        int markCount = (titleIdx >= 0) ? UmdNative.getPlaylistMarkCount(titleIdx) : 0;
+
+        if (titleIdx >= 0) {
+            final int tCi = UmdNative.getPlaylistClipIndex(titleIdx);
+            if (tCi >= 0) {
+                final double tStart = UmdNative.getPlaylistStartSec(titleIdx);
+                double tDur = UmdNative.getPlaylistDurationSec(titleIdx);
+                if (tDur < 0.5) tDur = UmdNative.getClipDurationSec(tCi);
+                final double tEnd = tStart + tDur;
+                final String tRaw = UmdNative.getPlaylistName(titleIdx);
+                String tSub = UmdNative.getClipName(tCi) + ".MPS  •  " + fmtTime(tDur)
+                        + (markCount > 0 ? ("  •  " + markCount + " Chapters") : "");
+                parent.addView(makeRow("Full Movie", tSub, "▶ Play",
+                        v -> launchPlayback(tCi, tStart, tEnd, "Full Movie"),
+                        v -> {
+                            showMpsInfoDialog("Full Movie", tRaw, tCi, tStart, tEnd, "Full Movie");
+                            return true;
+                        }));
+
+                if (markCount > 0) {
+                    GridLayout grid = new GridLayout(this);
+                    grid.setColumnCount(2);
+                    for (int m = 0; m < markCount; m++) {
+                        final double chStart = UmdNative.getPlaylistMarkSec(titleIdx, m);
+                        final double chEnd = (m + 1 < markCount)
+                                ? UmdNative.getPlaylistMarkSec(titleIdx, m + 1)
+                                : tEnd;
+                        final String chLabel = "Chapter " + (m + 1);
+                        View cell = makeMilkyDuoCell(chLabel,
+                                fmtTime(Math.max(0.0, chEnd - chStart)),
+                                Color.parseColor("#FACC15"), false,
+                                v -> launchPlayback(tCi, chStart, chEnd, chLabel),
+                                v -> {
+                                    showMpsInfoDialog(chLabel, tRaw, tCi, chStart, chEnd, chLabel);
+                                    return true;
+                                });
+                        GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+                        glp.width = 0;
+                        glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+                        glp.setMargins(dp(4), dp(4), dp(4), dp(4));
+                        grid.addView(cell, glp);
+                    }
+                    parent.addView(grid);
+                }
+            }
+        }
+
+        // Also show any separate non-MenuVideo/non-Dummy playlists (e.g. if chapters are separate playlists)
+        int n = UmdNative.getPlaylistCount();
+        for (int i = 0; i < n; i++) {
+            if (i == titleIdx) continue;
+            String raw = UmdNative.getPlaylistName(i);
+            if (isSpongeBobMovieHiddenPlaylist(raw)) continue;
+            int ci = UmdNative.getPlaylistClipIndex(i);
+            if (ci < 0) continue;
+            double dur = UmdNative.getPlaylistDurationSec(i);
+            if (dur < 0.5) dur = UmdNative.getClipDurationSec(ci);
+            double start = UmdNative.getPlaylistStartSec(i);
+            double end = start + dur;
+            String disp = prettyPlName(raw);
+            String subLine = UmdNative.getClipName(ci) + ".MPS  •  " + fmtTime(dur);
+            final int fCi = ci;
+            final double fStart = start;
+            final double fEnd = end;
+            final String fRaw = raw;
+            parent.addView(makeRow(disp, subLine, "▶ Play",
+                    v -> launchPlayback(fCi, fStart, fEnd, disp),
+                    v -> {
+                        showMpsInfoDialog(disp, fRaw, fCi, fStart, fEnd, "Chapter");
+                        return true;
+                    }));
+        }
     }
 
     private void addBoASection(LinearLayout parent, String title, String subtitle,
@@ -2861,7 +3056,7 @@ public class MainActivity extends Activity {
                         "• Audio — %s, %s (0x%02X / sub 0x%02X)\n", codecLabel, langStr, streamId, subId));
             } else if ("sub".equals(kind)) {
                 subCount++;
-                String codecLabel = (codec == 0x0020 || codec == 0) ? "PNG Overlay" : String.format(Locale.US, "Sub 0x%04X", codec);
+                String codecLabel = (codec == 0x0020 || codec == 0x0010 || codec == 0) ? "PNG Overlay" : String.format(Locale.US, "Sub 0x%04X", codec);
                 String langStr = "und".equals(lang) ? "Unspecified" : langLabel(lang);
                 streamList.append(String.format(Locale.US,
                         "• Subtitle — %s, %s (0x%02X / sub 0x%02X)\n", codecLabel, langStr, streamId, subId));

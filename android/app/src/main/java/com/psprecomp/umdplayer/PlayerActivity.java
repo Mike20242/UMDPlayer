@@ -613,6 +613,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             if (!isHiddenSubTrack(i)) { next = i; break; }
         }
         subSubId = (next >= 0) ? subIdOf(subTracks[next]) : -1;
+        prefSubIdx = next;
         clearSubtitlesOnUi();
         trackChangePending = true;
         updateTrackButtons();
