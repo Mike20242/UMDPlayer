@@ -1,30 +1,30 @@
 # UMDPlayer
 
-A **PSP UMD Video & UMD Music** player for Android built using [psprecomp](https://github.com/sp00nznet/psprecomp), powered by a zero-dependency C11 container parser/demuxer and pure-Rust startup effects.
+A **PSP UMD Video & UMD Music** player for Android built using [psprecomp](https://github.com/sp00nznet/psprecomp), powered by a zero-dependency C11 container parser/demuxer and pure-Rust startup & credits effects.
 
 ---
 
 ## Screenshots
 
-*Captured from personal testing on Android:*
+*Captured from personal testing on Android (from an earlier build prior to removing the `RCO Art` tab, moving **+ Import ISO** out of Library, and splitting **UMD Video** into **Movies** / **Series**):*
 
 ### Home Screen
 
 ![Home screen showing トム&ジェリー Vol.1 artwork, top-right controls, and floating glass dock](screenshots/main_screen.jpg)
 
-Full-bleed `PIC1.PNG` background artwork, title metadata, top-right **Episodes**, **About**, and **UMDPlayer** pills, and the floating glass dock (**Import ISO**, **Play Movie**, **Library**).
+Full-bleed `PIC1.PNG` background artwork, title metadata, top-right **Episodes / Chapters / Tracks**, **About**, and **UMDPlayer** pills, and the floating glass dock (**Import ISO**, **Play Movie**, **Library**).
 
 ### Library
 
 ![Library screen showing categorized UMD Video and UMD Music shelves](screenshots/library_screen.jpg)
 
-Categorized **UMD Video** and **UMD Music** shelves with catalog badges, selection indicator, **+ Import ISO**, and `Tap to select • Hold to delete`.
+Categorized horizontal shelves with catalog badges, active selection indicator, and `Tap to select • Hold to delete`. In **v0.7**, **UMD Video** is split into **Movies** and **Series** shelves alongside **UMD Music**, and **+ Import ISO** lives exclusively on Home.
 
 ### Episodes & Disc Menu
 
-![Episodes screen showing mapped episode list with durations and Audio & Subs / RCO Art tabs](screenshots/playlist_screen.jpg)
+![Episodes screen showing mapped episode list with durations](screenshots/playlist_screen.jpg)
 
-Mapped episode list with durations alongside the **Audio & Subs** and **RCO Art** tabs.
+Mapped episode list with durations (`Hold` any row/card to inspect its `.MPS` file details). In **v0.7**, the **RCO Art** tab has been removed across all discs.
 
 ## Features
 
@@ -36,11 +36,13 @@ Mapped episode list with durations alongside the **Audio & Subs** and **RCO Art*
   - Parses `CLIPINF/*.CLP` (`CLPI0088`) — video/audio/subtitle descriptors with ISO 639-1 language codes and full **EP keyframe seek maps**.
   - Extracts embedded PNG menu textures and `tex_*` labels from `RESOURCE/*.RCO` (`\0PRF`).
   - Streaming MPEG-PS (`STREAM/*.MPS`) demuxer: H.264 video (`0xE0`), ATRAC3+ audio (`0xBD/0x00..` with `0x0F 0xD0` header parsing), and embedded **PNG subtitle overlays** (`0xBD/0x80..` with multi-packet continuation reassembly, display duration, and coordinates).
-- **Android App (`android/`, `com.psprecomp.umdplayer`, `arm64-v8a`)**
-  - Landscape-only (`sensorLandscape`) with immersive sticky fullscreen hiding status and navigation bars.
-  - Pure-Rust `#![no_std]` startup sequence (`android/app/src/main/rust/`): PSP-inspired 3D boot animation and procedurally synthesized stereo startup chime on cold launch (tap or Back to skip), plus a hidden 10-tap fanfare easter egg on the **UMDPlayer** badge.
-  - Apple TV-style landscape home screen with full-bleed `PIC1.PNG` artwork, bold hero title, top-right **Episodes / Tracks / Disc Menu**, **About**, and **UMDPlayer** pills, and a floating glass dock (**Import ISO**, **Play Movie** / **Play Music**, **Library**).
-  - Categorized streaming-style **Library** with separate **UMD Video** and **UMD Music** horizontal 16:9 poster shelves; tap any title to select it and return to Home, or **hold (long-press)** to delete/keep it.
+- **Android App (`android/`, `com.psprecomp.umdplayer`, `arm64-v8a`, `v0.7`)**
+  - Landscape-only (`sensorLandscape`) with immersive sticky fullscreen hiding status and navigation bars, and automatic git-tag-based versioning in `android/app/build.gradle`.
+  - Pure-Rust `#![no_std]` effects (`android/app/src/main/rust/`): PSP-inspired 3D boot animation & stereo startup chime on cold launch (tap or Back to skip), hidden 10-tap fanfare easter egg on the **UMDPlayer** badge, and a seamless ambient stereo **Credits** music loop (`umd_credits.rs`).
+  - Rolling cinema-style **About / Credits** screen that scrolls bottom-to-top, fades out the credits music as it ends, and automatically returns to Home.
+  - Apple TV-style landscape home screen with full-bleed `PIC1.PNG` artwork, bold hero title, context-aware top-right menu pill (**Episodes**, **Chapters**, **Tracks**, or **Disc Menu**), **About**, and **UMDPlayer** pills, and a floating glass dock (**Import ISO**, **Play Movie** / **Play Music**, **Library**).
+  - Categorized streaming-style **Library** with **UMD Video** split into **Movies** and **Series** shelves plus **UMD Music**; tap any title to select it and return to Home, or **hold (long-press)** to delete/keep it.
+  - Streamlined Disc Menu without the **RCO Art** tab across all discs; **hold (long-press)** any episode, chapter, track, or playlist row to open a detailed **`.MPS` inspector** (file & `.CLP` sizes, 2048-byte pack count, EP keyframes, playback slice vs. full clip duration, elementary streams, role in UMD Video/Music, and shared playlist entries).
   - Validates imported ISOs and rejects PSP game/invalid ISOs with `"Hey! That's not the correct ISO! Try again!"`.
   - Extracts imported discs into `/sdcard/UMDPlayer/<catalog_id>/` (internal shared storage, requires All files access on Android 11+) with live progress, and auto-discovers them across restarts.
   - Decodes and gaplessly loops `SND0.AT3` background audio (using `smpl`/`fact` loop points via `libavcodec_atrac3p.so`) when a selected disc includes it.
@@ -52,12 +54,14 @@ Mapped episode list with durations alongside the **Audio & Subs** and **RCO Art*
 
 ## Tested Discs
 
-| Title | ID / Folder | Type | Highlights |
+| Title | ID / Folder | Category | Highlights |
 | --- | --- | --- | --- |
-| **Tom & Jerry Volume 1 (Japan)** (`トム&ジェリー Vol.1`) | `NFPA-64829` | UMD Video | 720×480 PAFF H.264, `ATRAC3+` (`ja`, `en`), 2 PNG sub tracks (`en`, `ja`; duplicate first `ja` hidden), 14 mapped episodes, `JA100000.RCO` (64 PNGs) |
-| **SpongeBob SquarePants Season 1 Volume 1** | `Sponge_Bob` | UMD Video | 10 mapped episodes (`Reef Blower`–`Home Sweet Pineapple`), gapless looping `SND0.AT3` (`44.1 kHz` stereo, `smpl` loop) |
-| **Hannah Montana Bonus Content** | `HannahMontana` | UMD Video | 3 mapped episodes, single-track/no-sub UI cleanup, `EN100000.RCO` |
-| **History of BoA (Korea)** | `UMKA-10003` | UMD Music | `PARAM.SFO` `MUSIC_VIDEO = 1`, Korean audio (`ko`) + English subs (`en`), 6 main tracks (Parts 1 & 2, Special Features, Intro/Credits) |
+| **The SpongeBob SquarePants Movie** | `TheSpongeBobSquarePants` | UMD Video · Movies | `1_Title` → **Full Movie** (`1:27:10`, 14 chapters), `2_MenuVideo`/`3_Dummy` hidden, **Chapters**-only tab, English subtitles (`codec 0x0010`) ON by default until toggled off, gapless `SND0.AT3` |
+| **小倉優子(×星野飛鳥) Milky & Duo** | `FSCU-6002` | UMD Video · Movies | Two-side **Chapters** view (`Side A` 13 chapters + Special, `Side B` 15 chapters + Special) |
+| **Tom & Jerry Volume 1 (Japan)** (`トム&ジェリー Vol.1`) | `NFPA-64829` | UMD Video · Series | 720×480 PAFF H.264, `ATRAC3+` (`ja`, `en`), 2 PNG sub tracks (`en`, `ja`; duplicate first `ja` hidden), 14 mapped episodes, `4_tokuten` excluded from **Play Movie** |
+| **SpongeBob SquarePants Season 1 Volume 1** | `Sponge_Bob` | UMD Video · Series | 10 mapped episodes (`Reef Blower`–`Home Sweet Pineapple`), **Play Movie** includes Nickelodeon `Logo` → episodes → `Credits`, gapless `SND0.AT3` (`44.1 kHz` stereo) |
+| **Hannah Montana Bonus Content** | `HannahMontana` | UMD Video · Series | 3 mapped episodes, **Episodes** label, single-track/no-sub UI cleanup |
+| **History of BoA (Korea)** | `UMKA-10003` | UMD Music | `PARAM.SFO` `MUSIC_VIDEO = 1`, Korean audio (`ko`) + English subs (`en`), **Tracks** grouped into Main / In-Story Music / Special Music Video (`movie1`/`movie12` hidden from Tracks; `movie12` excluded from **Play Music**) |
 
 ## Quick Start
 
